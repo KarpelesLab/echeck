@@ -2,8 +2,11 @@
 
 use thiserror::Error;
 
-/// The main error type for the echeck library.
+/// The error type for all echeck operations.
+///
+/// New variants may be added in minor releases.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum EcheckError {
     /// Certificate is empty or invalid
     #[error("certificate is empty or invalid")]
@@ -15,22 +18,39 @@ pub enum EcheckError {
 
     /// Quote data is too short
     #[error("quote data too short: {actual} bytes, need at least {expected}")]
-    QuoteDataTooShort { actual: usize, expected: usize },
+    QuoteDataTooShort {
+        /// Number of bytes available
+        actual: usize,
+        /// Number of bytes required
+        expected: usize,
+    },
 
     /// Invalid quote format
     #[error("invalid quote format: version {version}, size {size}")]
-    InvalidQuoteFormat { version: u16, size: usize },
+    InvalidQuoteFormat {
+        /// Quote version
+        version: u16,
+        /// Quote size in bytes
+        size: usize,
+    },
 
     /// Report data does not match certificate public key hash
     #[error("report data does not match certificate public key hash")]
     ReportDataMismatch {
+        /// SHA-256 hash of the certificate's public key
         expected: [u8; 32],
+        /// First 32 bytes of the quote's report data
         actual: [u8; 32],
     },
 
     /// Non-zero padding in report data
     #[error("non-zero padding found in report data at position {position}: 0x{value:02x}")]
-    NonZeroPadding { position: usize, value: u8 },
+    NonZeroPadding {
+        /// Byte offset within the 64-byte report data
+        position: usize,
+        /// The offending byte value
+        value: u8,
+    },
 
     /// ECDSA signature verification failed
     #[error("ECDSA signature verification failed: {0}")]
@@ -46,15 +66,19 @@ pub enum EcheckError {
 
     /// MRENCLAVE mismatch
     #[error("MRENCLAVE mismatch")]
-    MREnclaveMismatch {
+    MrEnclaveMismatch {
+        /// Expected MRENCLAVE
         expected: [u8; 32],
+        /// MRENCLAVE found in the quote
         actual: [u8; 32],
     },
 
     /// MRSIGNER mismatch
     #[error("MRSIGNER mismatch")]
-    MRSignerMismatch {
+    MrSignerMismatch {
+        /// Expected MRSIGNER
         expected: [u8; 32],
+        /// MRSIGNER found in the quote
         actual: [u8; 32],
     },
 

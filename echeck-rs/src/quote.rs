@@ -2,11 +2,11 @@
 
 use x509_parser::prelude::*;
 
-use crate::cert::PCKCertChain;
+use crate::cert::PckCertChain;
 use crate::crypto::{constant_time_compare_32, sha256, sha256_multi, verify_ecdsa_p256};
 use crate::error::{EcheckError, Result};
 use crate::types::{
-    DetailedQuoteInfo, QuoteInfo, SGXAuthData, SGXQuoteHeader, SGXReportBody, SGX_QUOTE_OID,
+    DetailedQuoteInfo, QuoteInfo, SgxAuthData, SgxQuoteHeader, SgxReportBody, SGX_QUOTE_OID,
 };
 
 // Use the external pem crate (not x509_parser's pem module)
@@ -44,7 +44,7 @@ pub struct Quote {
     /// Basename (32 bytes)
     pub basename: [u8; 32],
     /// Report body containing measurements
-    pub report_body: SGXReportBody,
+    pub report_body: SgxReportBody,
     /// Length of signature data
     pub signature_len: u32,
     /// Signature data (variable length)
@@ -100,7 +100,7 @@ impl Quote {
 
         // Parse report body (384 bytes)
         let report_body =
-            SGXReportBody::from_bytes(&data[offset..offset + 384]).ok_or_else(|| {
+            SgxReportBody::from_bytes(&data[offset..offset + 384]).ok_or_else(|| {
                 EcheckError::QuoteDataTooShort {
                     actual: data.len() - offset,
                     expected: 384,
@@ -224,7 +224,7 @@ impl Quote {
     ) -> Result<()> {
         if let Some(expected) = expected_mr_enclave {
             if !constant_time_compare_32(&self.report_body.mr_enclave, expected) {
-                return Err(EcheckError::MREnclaveMismatch {
+                return Err(EcheckError::MrEnclaveMismatch {
                     expected: *expected,
                     actual: self.report_body.mr_enclave,
                 });
@@ -233,7 +233,7 @@ impl Quote {
 
         if let Some(expected) = expected_mr_signer {
             if !constant_time_compare_32(&self.report_body.mr_signer, expected) {
-                return Err(EcheckError::MRSignerMismatch {
+                return Err(EcheckError::MrSignerMismatch {
                     expected: *expected,
                     actual: self.report_body.mr_signer,
                 });
@@ -244,23 +244,23 @@ impl Quote {
     }
 
     /// Extract PCK certificate chain from signature data
-    pub fn extract_pck_cert_chain(&self) -> Result<PCKCertChain> {
+    pub fn extract_pck_cert_chain(&self) -> Result<PckCertChain> {
         if self.version != 3 {
             return Err(EcheckError::UnsupportedQuoteVersion(self.version));
         }
 
-        if self.signature_data.len() < AUTH_DATA_OFFSET + SGXAuthData::HEADER_SIZE {
+        if self.signature_data.len() < AUTH_DATA_OFFSET + SgxAuthData::HEADER_SIZE {
             return Err(EcheckError::InvalidAuthData(
                 "Signature data too short for auth data".into(),
             ));
         }
 
         // Parse auth data starting at offset 576
-        let auth_data = SGXAuthData::from_bytes(&self.signature_data[AUTH_DATA_OFFSET..])
+        let auth_data = SgxAuthData::from_bytes(&self.signature_data[AUTH_DATA_OFFSET..])
             .ok_or_else(|| EcheckError::InvalidAuthData("Failed to parse auth data".into()))?;
 
         // Parse certificates from the PEM data
-        PCKCertChain::from_pem(&auth_data.cert_data)
+        PckCertChain::from_pem(&auth_data.cert_data)
     }
 
     /// Verify QE Report signature using PCK certificate's public key
@@ -410,22 +410,22 @@ fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
     };
 
     // Check minimum size for header
-    if raw_quote_data.len() < SGXQuoteHeader::SIZE {
+    if raw_quote_data.len() < SgxQuoteHeader::SIZE {
         return Err(EcheckError::QuoteDataTooShort {
             actual: raw_quote_data.len(),
-            expected: SGXQuoteHeader::SIZE,
+            expected: SgxQuoteHeader::SIZE,
         });
     }
 
     // Parse the header
     let header =
-        SGXQuoteHeader::from_bytes(&raw_quote_data).ok_or(EcheckError::QuoteDataTooShort {
+        SgxQuoteHeader::from_bytes(&raw_quote_data).ok_or(EcheckError::QuoteDataTooShort {
             actual: raw_quote_data.len(),
-            expected: SGXQuoteHeader::SIZE,
+            expected: SgxQuoteHeader::SIZE,
         })?;
 
     // Verify size makes sense
-    let data_start = SGXQuoteHeader::SIZE;
+    let data_start = SgxQuoteHeader::SIZE;
     let data_end = data_start + header.size as usize;
 
     if data_end > raw_quote_data.len() {
@@ -443,7 +443,7 @@ fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
 }
 
 /// Verify report data matches certificate public key hash
-pub fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
+pub(crate) fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
         EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e))
     })?;

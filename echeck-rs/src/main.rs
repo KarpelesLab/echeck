@@ -4,7 +4,7 @@
 //! embedded in X.509 certificates.
 
 use clap::Parser;
-use echeck::{extract_quote, verify_quote, EcheckError, Quote};
+use echeck::{extract_quote, verify_quote_at, EcheckError, Quote};
 use serde::Serialize;
 use std::io::{self, Read};
 use std::process::ExitCode;
@@ -165,7 +165,11 @@ fn main() -> ExitCode {
     };
 
     // Verify the quote
-    if let Err(e) = verify_quote(&cert_pem, &quote) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Err(e) = verify_quote_at(&cert_pem, &quote, now) {
         let error_msg = format_verification_error(&e, &args);
         handle_error(&args, &error_msg);
         return ExitCode::FAILURE;
@@ -262,7 +266,7 @@ fn format_verification_error(e: &EcheckError, args: &Args) -> String {
 
 fn format_measurement_error(e: &EcheckError, _info: &echeck::QuoteInfo, args: &Args) -> String {
     match e {
-        EcheckError::MREnclaveMismatch { expected, actual } => {
+        EcheckError::MrEnclaveMismatch { expected, actual } => {
             let mut msg = "MRENCLAVE value does not match expected value".to_string();
             if args.verbose {
                 msg.push_str(&format!("\nExpected: {}", hex::encode(expected)));
@@ -270,7 +274,7 @@ fn format_measurement_error(e: &EcheckError, _info: &echeck::QuoteInfo, args: &A
             }
             msg
         }
-        EcheckError::MRSignerMismatch { expected, actual } => {
+        EcheckError::MrSignerMismatch { expected, actual } => {
             let mut msg = "MRSIGNER value does not match expected value".to_string();
             if args.verbose {
                 msg.push_str(&format!("\nExpected: {}", hex::encode(expected)));
@@ -330,9 +334,9 @@ fn print_verbose_output(cert_pem: &[u8], quote: &Quote) {
     if let Ok(pck_chain) = quote.extract_pck_cert_chain() {
         println!(
             "Found PCK certificate chain ({} certificates)",
-            pck_chain.certificates.len()
+            pck_chain.certificates().len()
         );
-        for (i, cert_der) in pck_chain.certificates.iter().enumerate() {
+        for (i, cert_der) in pck_chain.certificates().iter().enumerate() {
             if let Ok((_, cert)) = x509_parser::prelude::X509Certificate::from_der(cert_der) {
                 println!("Certificate {}: {}", i + 1, cert.subject());
             }
@@ -402,7 +406,7 @@ fn print_json_output(cert_pem: &[u8], quote: &Quote) {
     // Try to add PCK certificate chain info
     if let Ok(pck_chain) = quote.extract_pck_cert_chain() {
         let mut certificates = Vec::new();
-        for cert_der in &pck_chain.certificates {
+        for cert_der in pck_chain.certificates() {
             if let Ok((_, cert)) = x509_parser::prelude::X509Certificate::from_der(cert_der) {
                 certificates.push(JsonPCKCertificate {
                     subject: Some(cert.subject().to_string()),
@@ -416,7 +420,7 @@ fn print_json_output(cert_pem: &[u8], quote: &Quote) {
             }
         }
         output.pck_cert_chain = Some(JsonPCKCertChain {
-            certificate_count: pck_chain.certificates.len(),
+            certificate_count: pck_chain.certificates().len(),
             certificates,
         });
     }

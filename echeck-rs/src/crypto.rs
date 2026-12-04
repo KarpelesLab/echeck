@@ -1,6 +1,5 @@
 //! Cryptographic utilities for SGX quote verification.
 
-use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -22,38 +21,32 @@ pub fn sha256_multi(data: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn parse_key_and_sig(
-    public_key_xy: &[u8; 64],
-    signature_rs: &[u8; 64],
-) -> Result<(VerifyingKey, Signature)> {
+fn parse_key(public_key_xy: &[u8; 64]) -> Result<VerifyingKey> {
     // Prepend 0x04 for uncompressed SEC1 point format
     let mut sec1 = [0u8; 65];
     sec1[0] = 0x04;
     sec1[1..].copy_from_slice(public_key_xy);
 
-    let key = VerifyingKey::from_sec1_bytes(&sec1)
-        .map_err(|_| EcheckError::CryptoError("Invalid ECDSA P-256 public key".into()))?;
-    let sig = Signature::from_slice(signature_rs).map_err(|_| {
-        EcheckError::SignatureVerificationFailed("Invalid ECDSA P-256 signature".into())
-    })?;
-    Ok((key, sig))
+    VerifyingKey::from_sec1_bytes(&sec1)
+        .map_err(|_| EcheckError::CryptoError("Invalid ECDSA P-256 public key".into()))
 }
 
-/// Verify an ECDSA P-256 signature over a pre-computed SHA-256 hash
-///
-/// # Arguments
-/// * `public_key_xy` - 64 bytes: X coordinate (32 bytes) || Y coordinate (32 bytes)
-/// * `message_hash` - SHA-256 hash of the signed message
-/// * `signature_rs` - 64 bytes: R component (32 bytes) || S component (32 bytes)
-pub fn verify_ecdsa_p256_prehashed(
-    public_key_xy: &[u8; 64],
-    message_hash: &[u8; 32],
-    signature_rs: &[u8; 64],
-) -> Result<()> {
-    let (key, sig) = parse_key_and_sig(public_key_xy, signature_rs)?;
-    key.verify_prehash(message_hash, &sig).map_err(|_| {
+fn verify(key: &VerifyingKey, message: &[u8], sig: &Signature) -> Result<()> {
+    key.verify(message, sig).map_err(|_| {
         EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into())
     })
+}
+
+/// Verify a DER-encoded ECDSA P-256 / SHA-256 signature (as used in X.509) over `message`.
+pub fn verify_ecdsa_p256_der(
+    public_key_xy: &[u8; 64],
+    message: &[u8],
+    signature_der: &[u8],
+) -> Result<()> {
+    let sig = Signature::from_der(signature_der).map_err(|_| {
+        EcheckError::SignatureVerificationFailed("Invalid DER ECDSA signature".into())
+    })?;
+    verify(&parse_key(public_key_xy)?, message, &sig)
 }
 
 /// Verify ECDSA P-256 signature over raw message data (hashed with SHA-256 internally)
@@ -67,10 +60,10 @@ pub fn verify_ecdsa_p256(
     message: &[u8],
     signature_rs: &[u8; 64],
 ) -> Result<()> {
-    let (key, sig) = parse_key_and_sig(public_key_xy, signature_rs)?;
-    key.verify(message, &sig).map_err(|_| {
-        EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into())
-    })
+    let sig = Signature::from_slice(signature_rs).map_err(|_| {
+        EcheckError::SignatureVerificationFailed("Invalid ECDSA P-256 signature".into())
+    })?;
+    verify(&parse_key(public_key_xy)?, message, &sig)
 }
 
 /// Constant-time comparison of two 32-byte arrays
@@ -78,18 +71,6 @@ pub fn verify_ecdsa_p256(
 /// Returns true if the arrays are equal, false otherwise.
 /// Uses constant-time comparison to prevent timing attacks.
 pub fn constant_time_compare_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.ct_eq(b).into()
-}
-
-/// Constant-time comparison of two byte slices of equal length
-///
-/// Returns true if the slices are equal, false otherwise.
-/// Uses constant-time comparison to prevent timing attacks.
-/// Returns false if the slices have different lengths.
-pub fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
     a.ct_eq(b).into()
 }
 
@@ -131,19 +112,5 @@ mod tests {
         let mut b = [0x42u8; 32];
         b[15] = 0x43;
         assert!(!constant_time_compare_32(&a, &b));
-    }
-
-    #[test]
-    fn test_constant_time_compare_equal() {
-        let a = vec![1u8, 2, 3, 4, 5];
-        let b = vec![1u8, 2, 3, 4, 5];
-        assert!(constant_time_compare(&a, &b));
-    }
-
-    #[test]
-    fn test_constant_time_compare_different_length() {
-        let a = vec![1u8, 2, 3, 4, 5];
-        let b = vec![1u8, 2, 3, 4];
-        assert!(!constant_time_compare(&a, &b));
     }
 }

@@ -5,21 +5,16 @@ use serde::{Deserialize, Serialize};
 /// OID for SGX quote extension in X.509 certificates
 pub const SGX_QUOTE_OID: &str = "1.3.6.1.4.1.311.105.1";
 
-/// SGX Quote Header (16 bytes) - prepended to quote data in certificates
-#[repr(C, packed)]
+/// SGX quote header (16 bytes) prepended to the quote data in certificates.
+///
+/// Layout: version (u32), type (u32), size (u32), reserved (u32); only `size` is used.
 #[derive(Debug, Clone, Copy)]
-pub struct SGXQuoteHeader {
-    /// Version of the header structure
-    pub version: u32,
-    /// Type of quote or data that follows
-    pub type_: u32,
-    /// Size of the data after this header
+pub(crate) struct SgxQuoteHeader {
+    /// Size of the quote data after this header
     pub size: u32,
-    /// Reserved field
-    pub reserved: u32,
 }
 
-impl SGXQuoteHeader {
+impl SgxQuoteHeader {
     /// Size of the header in bytes
     pub const SIZE: usize = 16;
 
@@ -29,18 +24,14 @@ impl SGXQuoteHeader {
             return None;
         }
         Some(Self {
-            version: u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
-            type_: u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
             size: u32::from_le_bytes([data[8], data[9], data[10], data[11]]),
-            reserved: u32::from_le_bytes([data[12], data[13], data[14], data[15]]),
         })
     }
 }
 
 /// SGX Report Body (384 bytes) - contains enclave measurements
-#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
-pub struct SGXReportBody {
+pub struct SgxReportBody {
     /// Security Version of the CPU (16 bytes)
     pub cpu_svn: [u8; 16],
     /// Which fields defined in SSA.MISC (4 bytes)
@@ -75,7 +66,7 @@ pub struct SGXReportBody {
     pub report_data: [u8; 64],
 }
 
-impl SGXReportBody {
+impl SgxReportBody {
     /// Size of the report body in bytes
     pub const SIZE: usize = 384;
 
@@ -224,70 +215,42 @@ pub struct DetailedQuoteInfo {
     pub raw_data_size: usize,
 }
 
-/// SGX Authentication Data structure
+/// QE certification data from an ECDSA quote's signature section.
+///
+/// Layout: auth data size (u16, must be 0x20), auth data (32 bytes),
+/// certification data type (u16, must be 5 = PCK cert chain),
+/// certification data size (u32), certification data.
 #[derive(Debug, Clone)]
-pub struct SGXAuthData {
-    /// Size of auth data (typically 0x0020)
-    pub auth_data_size: u16,
-    /// 32 bytes of auth data
-    pub auth_data: [u8; 32],
-    /// Certificate type (typically 0x0005)
-    pub cert_type: u16,
-    /// Size of certificate data
-    pub cert_data_size: u32,
-    /// Certificate data (PEM formatted PCK certs)
+pub(crate) struct SgxAuthData {
+    /// PCK certificate chain (concatenated PEM)
     pub cert_data: Vec<u8>,
 }
 
-impl SGXAuthData {
+impl SgxAuthData {
     /// Header size (before variable-length cert_data)
     pub const HEADER_SIZE: usize = 2 + 32 + 2 + 4; // 40 bytes
 
-    /// Parse auth data from bytes at the given offset
+    /// Parse auth data from bytes
     pub fn from_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < Self::HEADER_SIZE {
             return None;
         }
 
         let auth_data_size = u16::from_le_bytes([data[0], data[1]]);
-
-        // Validate auth data size
-        if auth_data_size != 0x0020 {
-            return None;
-        }
-
-        let mut auth_data = [0u8; 32];
-        auth_data.copy_from_slice(&data[2..34]);
-
         let cert_type = u16::from_le_bytes([data[34], data[35]]);
-        let cert_data_size = u32::from_le_bytes([data[36], data[37], data[38], data[39]]);
+        let cert_data_size = u32::from_le_bytes([data[36], data[37], data[38], data[39]]) as usize;
 
-        // Validate cert type
-        if cert_type != 0x0005 {
+        // Auth data must be 32 bytes, cert type must be PCK cert chain (5),
+        // and cert data must be at most 64KB
+        if auth_data_size != 0x0020 || cert_type != 0x0005 || cert_data_size > 64 * 1024 {
             return None;
         }
 
-        // Validate cert data size (max 64KB)
-        if cert_data_size > 64 * 1024 {
-            return None;
-        }
+        let cert_data = data
+            .get(Self::HEADER_SIZE..Self::HEADER_SIZE + cert_data_size)?
+            .to_vec();
 
-        let cert_data_start = Self::HEADER_SIZE;
-        let cert_data_end = cert_data_start + cert_data_size as usize;
-
-        if data.len() < cert_data_end {
-            return None;
-        }
-
-        let cert_data = data[cert_data_start..cert_data_end].to_vec();
-
-        Some(Self {
-            auth_data_size,
-            auth_data,
-            cert_type,
-            cert_data_size,
-            cert_data,
-        })
+        Some(Self { cert_data })
     }
 }
 
@@ -297,12 +260,12 @@ mod tests {
 
     #[test]
     fn test_sgx_quote_header_size() {
-        assert_eq!(SGXQuoteHeader::SIZE, 16);
+        assert_eq!(SgxQuoteHeader::SIZE, 16);
     }
 
     #[test]
     fn test_sgx_report_body_size() {
-        assert_eq!(SGXReportBody::SIZE, 384);
+        assert_eq!(SgxReportBody::SIZE, 384);
     }
 
     #[test]

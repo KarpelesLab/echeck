@@ -1,5 +1,8 @@
 //! Certificate chain handling for SGX quote verification.
 
+use x509_parser::oid_registry::{
+    OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ECDSA_WITH_SHA256,
+};
 use x509_parser::prelude::*;
 
 use crate::error::{EcheckError, Result};
@@ -28,29 +31,29 @@ AiEA4J0lrHoMs+Xo5o/sX6O9QWxHRAvZUGOdRQ7cvqRXaqI=
 /// Maximum certificate chain depth
 const MAX_CERT_CHAIN_DEPTH: usize = 10;
 
-/// PCK Certificate Chain extracted from an SGX quote
+/// PCK certificate chain extracted from an SGX quote.
+///
+/// The first certificate is the PCK (leaf) certificate, followed by the
+/// intermediate CA(s) and, usually, a copy of the Intel SGX Root CA.
 #[derive(Debug, Clone)]
-pub struct PCKCertChain {
-    /// All certificates in the chain (DER encoded)
-    pub certificates: Vec<Vec<u8>>,
-    /// PCK (leaf) certificate index
-    pub pck_index: usize,
-    /// Intermediate certificate index (if present)
-    pub intermediate_index: Option<usize>,
+pub struct PckCertChain {
+    certificates: Vec<Vec<u8>>,
 }
 
-impl PCKCertChain {
-    /// Parse certificate chain from PEM data
+impl PckCertChain {
+    /// Parse a certificate chain from concatenated PEM certificates.
+    ///
+    /// At most 10 PEM blocks are read; blocks that are not `CERTIFICATE`s are ignored.
     pub fn from_pem(pem_data: &[u8]) -> Result<Self> {
         let pems = pem_crate::parse_many(pem_data)
             .map_err(|e| EcheckError::PemParseError(format!("Failed to parse PEM: {}", e)))?;
 
-        let mut certificates = Vec::new();
-        for p in pems.iter().take(MAX_CERT_CHAIN_DEPTH) {
-            if p.tag() == "CERTIFICATE" {
-                certificates.push(p.contents().to_vec());
-            }
-        }
+        let certificates: Vec<Vec<u8>> = pems
+            .iter()
+            .take(MAX_CERT_CHAIN_DEPTH)
+            .filter(|p| p.tag() == "CERTIFICATE")
+            .map(|p| p.contents().to_vec())
+            .collect();
 
         if certificates.is_empty() {
             return Err(EcheckError::CertChainVerificationFailed(
@@ -58,31 +61,25 @@ impl PCKCertChain {
             ));
         }
 
-        let intermediate_index = if certificates.len() > 1 {
-            Some(1)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            certificates,
-            pck_index: 0, // First certificate is the leaf (PCK) certificate
-            intermediate_index,
-        })
+        Ok(Self { certificates })
     }
 
-    /// Get the PCK (leaf) certificate DER bytes
+    /// All certificates in the chain (DER encoded), leaf first.
+    pub fn certificates(&self) -> &[Vec<u8>] {
+        &self.certificates
+    }
+
+    /// The PCK (leaf) certificate, DER encoded.
     pub fn pck_cert_der(&self) -> &[u8] {
-        &self.certificates[self.pck_index]
+        &self.certificates[0]
     }
 
-    /// Get the intermediate certificate DER bytes (if present)
+    /// The first intermediate certificate (DER encoded), if present.
     pub fn intermediate_cert_der(&self) -> Option<&[u8]> {
-        self.intermediate_index
-            .map(|i| self.certificates[i].as_slice())
+        self.certificates.get(1).map(Vec::as_slice)
     }
 
-    /// Extract the PCK certificate's ECDSA public key (x, y coordinates)
+    /// Extract the PCK certificate's ECDSA P-256 public key as `x || y` (64 bytes).
     pub fn pck_public_key(&self) -> Result<[u8; 64]> {
         let (_, cert) = X509Certificate::from_der(self.pck_cert_der()).map_err(|e| {
             EcheckError::X509ParseError(format!("Failed to parse PCK certificate: {:?}", e))
@@ -91,107 +88,154 @@ impl PCKCertChain {
         extract_ecdsa_public_key(&cert)
     }
 
-    /// Verify the certificate chain against Intel's SGX Root CA
+    /// Verify the chain against the embedded Intel SGX Root CA, using the current system time.
+    ///
+    /// Not available on `wasm32-unknown-unknown`, which has no system clock;
+    /// use [`verify_with_intel_ca_at`](Self::verify_with_intel_ca_at) there.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn verify_with_intel_ca(&self) -> Result<()> {
-        // Parse the Intel SGX Root CA
-        let root_ca_pem = pem_crate::parse_many(INTEL_SGX_ROOT_CA_PEM.as_bytes())
-            .map_err(|e| {
-                EcheckError::PemParseError(format!("Failed to parse Intel Root CA: {}", e))
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                EcheckError::PemParseError("No certificate in Intel Root CA PEM".into())
-            })?;
-
-        let (_, root_ca) = X509Certificate::from_der(root_ca_pem.contents()).map_err(|e| {
-            EcheckError::X509ParseError(format!("Failed to parse Intel Root CA: {:?}", e))
-        })?;
-
-        self.verify_chain(&root_ca)
+        self.verify_with_intel_ca_at(crate::unix_time_now()?)
     }
 
-    /// Verify the certificate chain against a custom trusted CA
-    pub fn verify_with_ca(&self, trusted_ca_der: &[u8]) -> Result<()> {
-        let (_, trusted_ca) = X509Certificate::from_der(trusted_ca_der).map_err(|e| {
+    /// Verify the chain against the embedded Intel SGX Root CA at the given time
+    /// (seconds since the Unix epoch).
+    pub fn verify_with_intel_ca_at(&self, unix_time: i64) -> Result<()> {
+        self.verify_with_ca_at(&get_intel_sgx_root_ca_der()?, unix_time)
+    }
+
+    /// Verify the chain against a custom trusted root CA (DER encoded) at the given
+    /// time (seconds since the Unix epoch).
+    ///
+    /// Every certificate must be signed (ECDSA P-256 with SHA-256) by the next one,
+    /// the last by `trusted_ca_der`; every issuer must be a CA allowed to sign
+    /// certificates within its path length constraint; and every certificate,
+    /// including the root, must be valid at `unix_time`.
+    pub fn verify_with_ca_at(&self, trusted_ca_der: &[u8], unix_time: i64) -> Result<()> {
+        let fail = |msg: String| EcheckError::CertChainVerificationFailed(msg);
+
+        let time = ASN1Time::from_timestamp(unix_time)
+            .map_err(|_| fail(format!("Invalid verification time: {}", unix_time)))?;
+
+        let (_, root) = X509Certificate::from_der(trusted_ca_der).map_err(|e| {
             EcheckError::X509ParseError(format!("Failed to parse trusted CA: {:?}", e))
         })?;
 
-        self.verify_chain(&trusted_ca)
-    }
-
-    /// Verify the certificate chain
-    fn verify_chain(&self, root_ca: &X509Certificate) -> Result<()> {
-        if self.certificates.is_empty() {
-            return Err(EcheckError::CertChainVerificationFailed(
-                "Empty certificate chain".into(),
-            ));
+        // The quote usually carries a copy of the root; the trusted copy is used instead.
+        let mut ders: &[Vec<u8>] = &self.certificates;
+        if ders.len() > 1 && ders[ders.len() - 1].as_slice() == trusted_ca_der {
+            ders = &ders[..ders.len() - 1];
         }
 
-        // Parse all certificates in the chain
-        let mut parsed_certs = Vec::new();
-        for (i, cert_der) in self.certificates.iter().enumerate() {
-            let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+        let mut chain = Vec::with_capacity(ders.len() + 1);
+        for (i, der) in ders.iter().enumerate() {
+            let (_, cert) = X509Certificate::from_der(der).map_err(|e| {
                 EcheckError::X509ParseError(format!("Failed to parse certificate {}: {:?}", i, e))
             })?;
-            parsed_certs.push(cert);
+            chain.push(cert);
         }
+        chain.push(root);
 
-        // Verify the chain from leaf to root
-        // For SGX: PCK -> Intermediate -> Root CA
-        for i in 0..parsed_certs.len() {
-            let cert = &parsed_certs[i];
-
-            // Find the issuer certificate
-            let issuer = if i + 1 < parsed_certs.len() {
-                // Use the next certificate in the chain
-                Some(&parsed_certs[i + 1])
-            } else {
-                // Use the root CA
-                Some(root_ca)
-            };
-
-            if let Some(issuer_cert) = issuer {
-                // Verify issuer/subject relationship
-                if cert.issuer() != issuer_cert.subject() {
-                    return Err(EcheckError::CertChainVerificationFailed(format!(
-                        "Certificate {} issuer does not match certificate {} subject",
-                        i,
-                        i + 1
-                    )));
-                }
-
-                // Verify signature
-                // Note: x509-parser doesn't provide built-in signature verification
-                // For a production implementation, we would need to verify the ECDSA signature
-                // using ring or another crypto library
-
-                // For now, we verify the issuer/subject relationship and trust the chain
-                // A full implementation would:
-                // 1. Extract the issuer's public key
-                // 2. Verify the certificate's signature using that public key
+        for (i, cert) in chain.iter().enumerate() {
+            if !cert.validity().is_valid_at(time) {
+                return Err(fail(format!(
+                    "Certificate {} ({}) is not valid at the verification time",
+                    i,
+                    cert.subject()
+                )));
             }
         }
 
-        // Verify the last certificate in the chain is signed by the root CA
-        if let Some(last_cert) = parsed_certs.last() {
-            if last_cert.issuer() != root_ca.subject() {
-                // The last cert might be self-signed (root CA itself)
-                if last_cert.subject() != root_ca.subject() {
-                    return Err(EcheckError::CertChainVerificationFailed(
-                        "Certificate chain does not lead to trusted Intel Root CA".into(),
-                    ));
-                }
+        for i in 0..chain.len() - 1 {
+            let (cert, issuer) = (&chain[i], &chain[i + 1]);
+
+            if cert.issuer() != issuer.subject() {
+                return Err(fail(format!(
+                    "Certificate {} issuer does not match certificate {} subject",
+                    i,
+                    i + 1
+                )));
             }
+
+            check_issuer_is_ca(issuer, i).map_err(fail)?;
+            verify_cert_signature(cert, issuer)
+                .map_err(|e| fail(format!("Certificate {} signature is invalid: {}", i, e)))?;
         }
 
         Ok(())
     }
 }
 
+/// Check that `issuer` may sign certificates, with `ca_below` CA certificates
+/// between it and the leaf (excluding the leaf itself).
+fn check_issuer_is_ca(
+    issuer: &X509Certificate,
+    ca_below: usize,
+) -> std::result::Result<(), String> {
+    let bc = issuer
+        .basic_constraints()
+        .map_err(|e| format!("Invalid basic constraints in {}: {:?}", issuer.subject(), e))?
+        .map(|ext| ext.value);
+    match bc {
+        Some(bc) if bc.ca => {
+            if let Some(max) = bc.path_len_constraint {
+                if ca_below > max as usize {
+                    return Err(format!(
+                        "Path length constraint of {} exceeded",
+                        issuer.subject()
+                    ));
+                }
+            }
+        }
+        _ => return Err(format!("Issuer {} is not a CA", issuer.subject())),
+    }
+
+    let ku = issuer
+        .key_usage()
+        .map_err(|e| format!("Invalid key usage in {}: {:?}", issuer.subject(), e))?;
+    if let Some(ku) = ku {
+        if !ku.value.key_cert_sign() {
+            return Err(format!(
+                "Issuer {} may not sign certificates",
+                issuer.subject()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `cert`'s ECDSA P-256 / SHA-256 signature with `issuer`'s public key.
+fn verify_cert_signature(
+    cert: &X509Certificate,
+    issuer: &X509Certificate,
+) -> std::result::Result<(), String> {
+    if cert.signature_algorithm.algorithm != OID_SIG_ECDSA_WITH_SHA256 {
+        return Err(format!(
+            "unsupported signature algorithm {}",
+            cert.signature_algorithm.algorithm
+        ));
+    }
+    let issuer_key = extract_ecdsa_public_key(issuer).map_err(|e| e.to_string())?;
+    crate::crypto::verify_ecdsa_p256_der(
+        &issuer_key,
+        cert.tbs_certificate.as_ref(),
+        &cert.signature_value.data,
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// Extract ECDSA P-256 public key coordinates from a certificate
 fn extract_ecdsa_public_key(cert: &X509Certificate) -> Result<[u8; 64]> {
     let public_key = cert.public_key();
+    let curve = public_key
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| p.as_oid().ok());
+    if public_key.algorithm.algorithm != OID_KEY_TYPE_EC_PUBLIC_KEY || curve != Some(OID_EC_P256) {
+        return Err(EcheckError::CryptoError(
+            "Public key is not an ECDSA P-256 key".into(),
+        ));
+    }
     let key_data = public_key.subject_public_key.as_ref();
 
     // The key data should be an uncompressed point (0x04 || x || y)

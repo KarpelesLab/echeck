@@ -5,7 +5,13 @@ edition = "2021"
 license = "MIT"
 authors = ["KarpelesLab"]
 repository = "https://github.com/KarpelesLab/echeck"
-description = "Intel SGX quote verification library and CLI tool"
+documentation = "https://docs.rs/echeck"
+readme = "README.md"
+description = "Verify Intel SGX DCAP quotes embedded in X.509 certificates (RA-TLS), with a CLI tool"
+keywords = ["sgx", "attestation", "dcap", "ra-tls", "enclave"]
+categories = ["cryptography", "authentication", "command-line-utilities"]
+rust-version = "1.85"
+include = ["src/**/*.rs", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
 [lib]
 name = "echeck"
