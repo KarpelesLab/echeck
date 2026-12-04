@@ -1,0 +1,55 @@
+[package]
+name = "echeck"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["KarpelesLab"]
+repository = "https://github.com/KarpelesLab/echeck"
+description = "Intel SGX quote verification library and CLI tool"
+
+[lib]
+name = "echeck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "echeck"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Dependencies needed only by the command-line tool.
+# Library users can disable with `default-features = false`.
+cli = ["dep:clap", "dep:serde_json"]
+
+[dependencies]
+# Crypto - pure-Rust ECDSA P-256 verification and SHA-256 (no RNG required)
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+
+# X.509 parsing
+x509-parser = "0.16"
+der-parser = "9.0"
+
+# Error handling
+thiserror = "1.0"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", optional = true }
+
+# Constant-time comparison
+subtle = "2.5"
+
+# PEM decoding
+pem = "3.0"
+
+# Hex encoding/decoding for display
+hex = "0.4"
+
+# CLI argument parsing (binary only)
+clap = { version = "4.4", features = ["derive"], optional = true }
+
+[dev-dependencies]
+tempfile = "3.0"
+serde_json = "1.0"
