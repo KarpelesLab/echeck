@@ -1,6 +1,6 @@
 # echeck-cli
 
-A Go command-line tool for extracting and validating Intel SGX quotes embedded in X.509 certificates. This is the Go equivalent of the C echeck program, built using the echeck Go library.
+A Go command-line tool for extracting and validating Intel DCAP quotes (SGX and TDX, quote versions 3, 4 and 5) embedded in X.509 certificates or given as raw quote files. This is the Go equivalent of the C echeck program, built using the echeck Go library.
 
 ## Installation
 
@@ -22,7 +22,10 @@ go build -o echeck-cli .
 
 ```
 echeck-cli [OPTIONS] <certificate.pem>
+echeck-cli [OPTIONS] --quote <quote.dat>
 ```
+
+Use `-` as the file name to read from stdin.
 
 ### Options
 
@@ -33,6 +36,12 @@ echeck-cli [OPTIONS] <certificate.pem>
 - `-r, --raw`: Output in machine-readable format (key=value)
 - `--mrenclave=<hash>`: Verify the SGX quote has the specified MRENCLAVE value (64 hex characters)
 - `--mrsigner=<hash>`: Verify the SGX quote has the specified MRSIGNER value (64 hex characters)
+- `--mrtd=<hash>`: Verify the TDX quote has the specified MRTD value (96 hex characters)
+- `--json`: Output in JSON format
+- `--quote`: The input is a raw binary quote, verified on its own (signature, PCK certificate chain, attestation key certification) without the certificate binding check
+- `--time=<unix>`: Verify the PCK certificate chain at this time (Unix seconds) instead of now
+
+`--mrenclave` / `--mrsigner` fail on a TDX quote, and `--mrtd` fails on an SGX quote.
 
 ## Examples
 
@@ -94,6 +103,15 @@ echeck-cli --mrenclave=df2493c11fc01708af6913323b64e20ae84b12779dbe44ba428da66df
 echeck-cli --mrsigner=976aa9f931b8a16e01e01895d627e3ee96dce5478ebbbc77e120a25c79fe6016 test/sample.pem
 # Output: SGX quote verification successful
 ```
+
+### Verify a raw TDX quote
+```bash
+echeck-cli --quote --mrtd=91eb2b44d141d4ece09f0c75c2c53d247a3c68edd7fafe8a3520c942a604a407de03ae6dc5f87f27428b2538873118b7 test/quotes/tdx-v4.dat
+# Output: TDX quote verification successful
+```
+
+For TDX quotes, verbose, raw and JSON output show MRTD, RTMR0-3 and the other TD
+report fields instead of MRENCLAVE / MRSIGNER (`td_measurements` in JSON).
 
 ## Features
 

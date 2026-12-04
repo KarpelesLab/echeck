@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::types::TeeType;
+
 /// The error type for all echeck operations.
 ///
 /// New variants may be added in minor releases.
@@ -25,13 +27,33 @@ pub enum EcheckError {
         expected: usize,
     },
 
-    /// Invalid quote format
-    #[error("invalid quote format: version {version}, size {size}")]
-    InvalidQuoteFormat {
-        /// Quote version
-        version: u16,
-        /// Quote size in bytes
-        size: usize,
+    /// The quote does not match the DCAP quote format
+    #[error("malformed quote: {0}")]
+    MalformedQuote(String),
+
+    /// Unsupported quote version
+    #[error("unsupported quote version: {0} (supported: 3, 4, 5)")]
+    UnsupportedQuoteVersion(u16),
+
+    /// Unsupported attestation key type
+    #[error("unsupported attestation key type: {0} (only 2, ECDSA P-256, is supported)")]
+    UnsupportedAttestationKeyType(u16),
+
+    /// Unsupported TEE type in a v4/v5 quote header
+    #[error("unsupported TEE type: 0x{0:08x}")]
+    UnsupportedTeeType(u32),
+
+    /// Unsupported body type in a v5 quote
+    #[error("unsupported quote body type: {0}")]
+    UnsupportedBodyType(u16),
+
+    /// The operation needs a quote from another TEE (e.g. MRENCLAVE on a TDX quote)
+    #[error("{actual} quote where a {expected} quote is required")]
+    WrongTeeType {
+        /// TEE type the operation applies to
+        expected: TeeType,
+        /// TEE type of the quote
+        actual: TeeType,
     },
 
     /// Report data does not match certificate public key hash
@@ -82,6 +104,15 @@ pub enum EcheckError {
         actual: [u8; 32],
     },
 
+    /// MRTD mismatch
+    #[error("MRTD mismatch")]
+    MrTdMismatch {
+        /// Expected MRTD
+        expected: [u8; 48],
+        /// MRTD found in the quote
+        actual: [u8; 48],
+    },
+
     /// PEM parsing failed
     #[error("PEM parsing failed: {0}")]
     PemParseError(String),
@@ -94,17 +125,9 @@ pub enum EcheckError {
     #[error("crypto error: {0}")]
     CryptoError(String),
 
-    /// Invalid auth data
-    #[error("invalid auth data: {0}")]
-    InvalidAuthData(String),
-
     /// IO error
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
-
-    /// Unsupported quote version
-    #[error("unsupported quote version: {0} (only version 3 ECDSA quotes are supported)")]
-    UnsupportedQuoteVersion(u16),
 }
 
 /// Result type alias for echeck operations.

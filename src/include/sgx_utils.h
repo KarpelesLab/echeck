@@ -1,24 +1,28 @@
 #ifndef SGX_UTILS_H
 #define SGX_UTILS_H
 
-/* SGX types included via echeck.h */
-
 /* Include centralized OpenSSL header */
 #include "echeck_openssl.h"
+#include "quote_format.h"
 
 /* Debug utility to dump a buffer with a name */
 void dump_buffer(const char *name, const unsigned char *data, size_t len);
 
-/* Extract the attestation key from the quote signature data */
-int extract_attestation_key(const sgx_quote_t *quote, EVP_PKEY **out_key);
+/* Build a P-256 public key from raw x || y coordinates (64 bytes, big-endian) */
+int ec_pubkey_from_xy(const uint8_t *xy, EVP_PKEY **out_key);
 
-/* Extract and parse ECDSA signature from quote */
-int extract_ecdsa_signature(const sgx_quote_t *quote, 
-                          unsigned char **sig_r, unsigned int *sig_r_len,
-                          unsigned char **sig_s, unsigned int *sig_s_len);
+/* Verify an ECDSA P-256 signature (r || s, 64 bytes) over SHA-256(message) */
+int verify_ecdsa_p256_rs(const uint8_t *message, size_t message_len,
+                         const uint8_t *sig_rs, EVP_PKEY *pubkey);
 
-/* Function to compute the hash of the quote for signature verification */
-int compute_quote_hash_for_sig(const sgx_quote_t *quote, unsigned char *hash, unsigned int *hash_len);
+/* Verify the quote signature over the signed region with the quote's attestation key */
+int verify_quote_ecdsa_signature(const dcap_quote_t *quote);
+
+/* Verify the QE report signature with the PCK certificate's public key */
+int verify_qe_report_signature(const dcap_quote_t *quote, EVP_PKEY *pck_pubkey);
+
+/* Verify that the QE report data binds the attestation key and QE authentication data */
+int verify_qe_report_data(const dcap_quote_t *quote);
 
 /* Verify ECDSA signature with extracted key and quote hash */
 int verify_quote_signature_raw(const unsigned char *quote_hash, unsigned int quote_hash_len,

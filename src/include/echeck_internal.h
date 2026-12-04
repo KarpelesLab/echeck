@@ -11,36 +11,16 @@
 
 #include "echeck.h"
 #include "echeck_quote.h"
+#include <time.h>
 
 /* Include centralized OpenSSL header */
 #include "echeck_openssl.h"
 
-/* Internal functions from ca.c */
-STACK_OF(X509)* get_trusted_ca_certificates(void);
-
-/* Internal functions from sgx_quote_parser.c */
-int parse_ecdsa_signature(const unsigned char *sig_data, size_t sig_size, ECDSA_SIG **out_sig);
-int extract_pck_certs(const sgx_quote_t *quote, STACK_OF(X509) **out_cert_stack);
-int extract_qe_report(const sgx_quote_t *quote, unsigned char **out_report, size_t *out_report_size);
-int extract_attestation_key(const sgx_quote_t *quote, EVP_PKEY **out_key);
-
-/* Internal functions from sgx_utils.c - QE Report verification */
-int verify_qe_report_signature(const sgx_quote_t *quote, EVP_PKEY *pck_pubkey);
-int verify_qe_report_data(const sgx_quote_t *quote);
-
-/* Internal functions from sgx_quote_verify.c */
-int verify_pck_cert_chain(STACK_OF(X509) *cert_stack);
-int verify_attestation_key(const sgx_quote_t *quote, EVP_PKEY *attestation_key,
-                        STACK_OF(X509) *cert_stack);
-
-/* Internal functions from sgx_cert_verify.c */
-int verify_certificate_chain(X509 *leaf_cert, STACK_OF(X509) *chain,
-                            STACK_OF(X509) *trusted_certs,
-                            echeck_verification_result_t *result);
+/* Verification time for certificate chains (0 = current time), from common.c */
+time_t get_verification_time(void);
 
 /* Internal functions from sgx_utils.c */
 void dump_buffer(const char *name, const unsigned char *data, size_t len);
-int print_x509_name(X509_NAME *name);
 
 /* Error handling utility (from common.c) */
 void print_openssl_error(const char *msg);

@@ -1,29 +1,39 @@
-//! Intel SGX Quote Verification Library for Rust
+//! Verify Intel DCAP attestation quotes (SGX and TDX).
 //!
-//! This library provides functions for extracting and validating
-//! Intel SGX quotes embedded in X.509 certificates.
+//! Supports quote versions 3, 4 and 5 with an ECDSA P-256 attestation key, from
+//! SGX enclaves or TDX trust domains. Quotes can come from an X.509 certificate
+//! (RA-TLS, see [`extract_quote`] and [`verify_quote`]) or be verified on their
+//! own ([`Quote::from_bytes`] and [`Quote::verify`]).
 //!
-//! # Example
+//! Verification checks the quote signature, the PCK certificate chain up to the
+//! Intel SGX Root CA, and the certification of the attestation key by the PCK
+//! certificate. It does not check measurements, which the caller compares, nor
+//! QE identity, TCB status or revocation, which need Intel PCS collateral.
+//!
+//! # Example: RA-TLS certificate
 //!
 //! ```rust,no_run
-//! use echeck::{extract_quote, verify_quote};
-//!
 //! fn main() -> echeck::Result<()> {
-//!     // Load certificate PEM data
 //!     let cert_pem = std::fs::read("certificate.pem")?;
+//!     let quote = echeck::extract_quote(&cert_pem)?;
+//!     echeck::verify_quote(&cert_pem, &quote)?;
 //!
-//!     // Extract the SGX quote
-//!     let quote = extract_quote(&cert_pem)?;
+//!     let expected_mr_enclave = [0u8; 32]; // the enclave you expect
+//!     echeck::verify_measurements(&quote, Some(&expected_mr_enclave), None)?;
+//!     Ok(())
+//! }
+//! ```
 //!
-//!     // Get quote information
-//!     let info = quote.get_info();
-//!     println!("MRENCLAVE: {}", info.mr_enclave);
-//!     println!("MRSIGNER: {}", info.mr_signer);
+//! # Example: raw TDX quote
 //!
-//!     // Perform full verification
-//!     verify_quote(&cert_pem, &quote)?;
+//! ```rust,no_run
+//! fn main() -> echeck::Result<()> {
+//!     let quote = echeck::Quote::from_bytes(&std::fs::read("quote.dat")?)?;
+//!     quote.verify()?;
 //!
-//!     println!("Quote verification successful!");
+//!     let td = quote.td_report().expect("not a TDX quote");
+//!     println!("MRTD: {}", hex::encode(td.mr_td));
+//!     // The caller checks td.report_data, td.mr_td and td.rtmr against its policy.
 //!     Ok(())
 //! }
 //! ```
@@ -40,7 +50,10 @@ mod types;
 pub use cert::{get_intel_sgx_root_ca_der, get_intel_sgx_root_ca_pem, PckCertChain};
 pub use error::{EcheckError, Result};
 pub use quote::{extract_quote_from_der, extract_quote_from_pem, Quote};
-pub use types::{DetailedQuoteInfo, QuoteInfo, SgxReportBody, SGX_QUOTE_OID};
+pub use types::{
+    BodyType, DetailedQuoteInfo, QuoteBody, QuoteInfo, SgxReportBody, TdReport, TeeType,
+    SGX_QUOTE_OID,
+};
 
 /// Extract an SGX quote from a PEM-encoded X.509 certificate.
 ///
@@ -51,7 +64,7 @@ pub use types::{DetailedQuoteInfo, QuoteInfo, SgxReportBody, SGX_QUOTE_OID};
 /// ```rust,no_run
 /// let cert_pem = std::fs::read("certificate.pem").unwrap();
 /// let quote = echeck::extract_quote(&cert_pem).unwrap();
-/// println!("Quote version: {}", quote.version);
+/// println!("Quote version: {}", quote.version());
 /// ```
 pub fn extract_quote(cert_pem: &[u8]) -> Result<Quote> {
     extract_quote_from_pem(cert_pem)
@@ -80,22 +93,18 @@ pub fn verify_quote(cert_pem: &[u8], quote: &Quote) -> Result<()> {
     verify_quote_at(cert_pem, quote, unix_time_now()?)
 }
 
-/// Verify an SGX quote against its certificate at the given time
-/// (seconds since the Unix epoch).
+/// Verify a quote against the certificate it was extracted from, at the given
+/// time (seconds since the Unix epoch).
 ///
-/// Checks, in order:
-/// 1. The quote's report data is the SHA-256 hash of the certificate's
-///    public key, followed by 32 zero bytes.
-/// 2. The quote is a version 3 (ECDSA) quote; any other version returns
-///    [`EcheckError::UnsupportedQuoteVersion`].
-/// 3. The quote's ECDSA signature is valid for its attestation key.
-/// 4. The PCK certificate chain in the quote chains to the Intel SGX Root CA,
-///    with valid signatures, CA constraints and validity periods at `unix_time`.
-/// 5. The attestation key is certified by the PCK certificate (QE report
-///    signature and report data binding).
+/// Checks that the quote's report data is the SHA-256 hash of the certificate's
+/// public key followed by 32 zero bytes, then everything [`Quote::verify_at`]
+/// checks: the quote signature, the PCK certificate chain up to the Intel SGX
+/// Root CA (signatures, CA constraints and validity periods at `unix_time`), and
+/// the certification of the attestation key by the PCK certificate.
 ///
-/// This does not check MRENCLAVE / MRSIGNER; use [`verify_measurements`] for
-/// that, nor TCB status or certificate revocation.
+/// Works for SGX and TDX quotes of versions 3, 4 and 5. This does not check
+/// measurements (use [`verify_measurements`] or [`verify_td_measurements`]),
+/// QE identity, TCB status or certificate revocation.
 pub fn verify_quote_at(cert_pem: &[u8], quote: &Quote, unix_time: i64) -> Result<()> {
     let pems = pem::parse_many(cert_pem)
         .map_err(|e| EcheckError::PemParseError(format!("Failed to parse PEM: {}", e)))?;
@@ -112,24 +121,8 @@ pub fn verify_quote_at(cert_pem: &[u8], quote: &Quote, unix_time: i64) -> Result
         )));
     }
 
-    // Step 1: Verify report data matches certificate public key hash
     quote::verify_report_data(p.contents(), quote)?;
-
-    // Step 2: Only version 3 (ECDSA) quotes are supported
-    if quote.version != 3 {
-        return Err(EcheckError::UnsupportedQuoteVersion(quote.version));
-    }
-
-    // Step 3: ECDSA signature verification
-    quote.verify_ecdsa_signature()?;
-
-    // Step 4: PCK certificate chain validation
-    let pck_chain = quote.extract_pck_cert_chain()?;
-    pck_chain.verify_with_intel_ca_at(unix_time)?;
-
-    // Step 5: Verify attestation key certification
-    let pck_public_key = pck_chain.pck_public_key()?;
-    quote.verify_attestation_key_certification(&pck_public_key)
+    quote.verify_at(unix_time)
 }
 
 /// Current system time in seconds since the Unix epoch.
@@ -142,16 +135,26 @@ pub(crate) fn unix_time_now() -> Result<i64> {
         .ok_or_else(|| EcheckError::CertChainVerificationFailed("System time is invalid".into()))
 }
 
-/// Check the quote's MRENCLAVE and/or MRSIGNER against expected values.
+/// Check an SGX quote's MRENCLAVE and/or MRSIGNER against expected values.
 ///
 /// `None` skips that check. Comparisons are constant-time. Only meaningful
-/// after [`verify_quote`] has succeeded.
+/// after the quote has been verified. Returns [`EcheckError::WrongTeeType`]
+/// for a TDX quote.
 pub fn verify_measurements(
     quote: &Quote,
     expected_mr_enclave: Option<&[u8; 32]>,
     expected_mr_signer: Option<&[u8; 32]>,
 ) -> Result<()> {
     quote.verify_measurements(expected_mr_enclave, expected_mr_signer)
+}
+
+/// Check a TDX quote's MRTD against an expected value (constant-time).
+///
+/// Only meaningful after the quote has been verified. Returns
+/// [`EcheckError::WrongTeeType`] for an SGX quote. Other TD measurements
+/// (RTMRs, MRCONFIGID, ...) are available from [`Quote::td_report`].
+pub fn verify_td_measurements(quote: &Quote, expected_mr_td: &[u8; 48]) -> Result<()> {
+    quote.verify_td_measurements(expected_mr_td)
 }
 
 /// Compute the SHA-256 hash of a DER-encoded SubjectPublicKeyInfo.

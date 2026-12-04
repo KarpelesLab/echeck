@@ -55,11 +55,11 @@ func TestExtractQuoteWithSample(t *testing.T) {
 	info := quote.GetQuoteInfo()
 	expectedMREnclave := "df2493c11fc01708af6913323b64e20ae84b12779dbe44ba428da66dfc4488f5"
 	expectedMRSigner := "976aa9f931b8a16e01e01895d627e3ee96dce5478ebbbc77e120a25c79fe6016"
-	
+
 	if fmt.Sprintf("%x", info.MREnclave) != expectedMREnclave {
 		t.Errorf("Unexpected MRENCLAVE: got %x, expected %s", info.MREnclave, expectedMREnclave)
 	}
-	
+
 	if fmt.Sprintf("%x", info.MRSigner) != expectedMRSigner {
 		t.Errorf("Unexpected MRSIGNER: got %x, expected %s", info.MRSigner, expectedMRSigner)
 	}
@@ -354,7 +354,7 @@ func BenchmarkExtractQuote(b *testing.B) {
 
 func TestECDSASignatureVerificationWithSample(t *testing.T) {
 	testCases := []string{"test/sample.pem", "test/sample2.pem"}
-	
+
 	for _, testFile := range testCases {
 		t.Run(testFile, func(t *testing.T) {
 			// Test ECDSA signature verification specifically

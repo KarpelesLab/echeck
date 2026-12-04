@@ -1,14 +1,14 @@
 [package]
 name = "echeck"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["KarpelesLab"]
 repository = "https://github.com/KarpelesLab/echeck"
 documentation = "https://docs.rs/echeck"
 readme = "README.md"
-description = "Verify Intel SGX DCAP quotes embedded in X.509 certificates (RA-TLS), with a CLI tool"
-keywords = ["sgx", "attestation", "dcap", "ra-tls", "enclave"]
+description = "Verify Intel DCAP attestation quotes (SGX and TDX, versions 3-5) from X.509 certificates (RA-TLS) or raw, with a CLI tool"
+keywords = ["sgx", "tdx", "attestation", "dcap", "ra-tls"]
 categories = ["cryptography", "authentication", "command-line-utilities"]
 rust-version = "1.85"
 include = ["src/**/*.rs", "tests/**", "Cargo.toml", "README.md", "LICENSE"]

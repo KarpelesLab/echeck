@@ -63,7 +63,7 @@ int extract_sgx_quote(void *cert_ptr, sgx_quote_buffer_t *quote_buffer) {
             int raw_len = ASN1_STRING_length(ext_data);
 
             /* Check if we have at least enough data for the header */
-            if (raw_len < sizeof(sgx_quote_header_t)) {
+            if (raw_len < (int)sizeof(sgx_quote_header_t)) {
                 fprintf(stderr, "SGX quote data too short for header: %d bytes\n", raw_len);
                 return 0;
             }
@@ -114,71 +114,4 @@ int extract_sgx_quote(void *cert_ptr, sgx_quote_buffer_t *quote_buffer) {
     
     /* SGX quote extension not found */
     return 0;
-}
-
-/* Compute a hash of the SGX quote body for verification */
-int compute_quote_hash(const sgx_quote_t *quote, unsigned char *hash, unsigned int *hash_len) {
-    /* Create an EVP message digest context for SHA256 */
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) {
-        print_openssl_error("Error creating message digest context");
-        return 0;
-    }
-    
-    /* Initialize the digest context for SHA256 */
-    if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1) {
-        print_openssl_error("Error initializing message digest");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    
-    /* For version 3 ECDSA quotes, we hash everything up to but not including the signature_len field */
-    const size_t hash_size = offsetof(sgx_quote_t, signature_len);
-    
-    /* Add the quote data to the digest */
-    if (EVP_DigestUpdate(mdctx, quote, hash_size) != 1) {
-        print_openssl_error("Error updating message digest");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    
-    /* Finalize and get the digest value */
-    if (EVP_DigestFinal_ex(mdctx, hash, hash_len) != 1) {
-        print_openssl_error("Error finalizing message digest");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    
-    /* Free the message digest context */
-    EVP_MD_CTX_free(mdctx);
-    
-    return 1;
-}
-
-/* Parse PEM certificate from quote signature data */
-X509 *parse_quote_cert(const uint8_t *cert_data, size_t cert_data_size) {
-    BIO *cert_bio;
-    X509 *cert = NULL;
-
-    /* Validate size before casting to int (BIO_new_mem_buf takes int) */
-    if (cert_data_size == 0 || cert_data_size > INT_MAX) {
-        fprintf(stderr, "Error: Invalid certificate data size: %zu\n", cert_data_size);
-        return NULL;
-    }
-
-    /* Create a BIO for the certificate data using explicit size */
-    cert_bio = BIO_new_mem_buf(cert_data, (int)cert_data_size);
-    if (!cert_bio) {
-        print_openssl_error("Error creating BIO for certificate data");
-        return NULL;
-    }
-    
-    /* Try to read the certificate */
-    cert = PEM_read_bio_X509(cert_bio, NULL, NULL, NULL);
-    if (!cert) {
-        print_openssl_error("Error reading certificate from data");
-    }
-    
-    BIO_free(cert_bio);
-    return cert;
 }

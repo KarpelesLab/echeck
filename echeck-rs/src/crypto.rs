@@ -74,6 +74,11 @@ pub fn constant_time_compare_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.ct_eq(b).into()
 }
 
+/// Constant-time comparison of two byte slices; `false` if the lengths differ.
+pub fn constant_time_compare(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

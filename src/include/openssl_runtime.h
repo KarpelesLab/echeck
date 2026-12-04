@@ -10,6 +10,7 @@
 #ifdef OPENSSL_RUNTIME_LINK
 
 #include <stdio.h>
+#include <time.h>
 #include <stddef.h>
 
 /* Prevent OpenSSL headers from being included during runtime linking */
@@ -152,6 +153,7 @@ extern X509_STORE_CTX* (*X509_STORE_CTX_new)(void);
 extern void (*X509_STORE_CTX_free)(X509_STORE_CTX *ctx);
 extern int (*X509_STORE_CTX_init)(X509_STORE_CTX *ctx, X509_STORE *store, X509 *x, STACK_OF(X509) *chain);
 extern int (*X509_STORE_CTX_get_error)(X509_STORE_CTX *ctx);
+extern void (*X509_STORE_CTX_set_time)(X509_STORE_CTX *ctx, unsigned long flags, time_t t);
 extern X509_VERIFY_PARAM *(*X509_STORE_get0_param)(X509_STORE *ctx);
 extern int (*X509_VERIFY_PARAM_set_flags)(X509_VERIFY_PARAM *param, unsigned long flags);
 
@@ -165,7 +167,7 @@ extern void (*EVP_PKEY_CTX_free)(EVP_PKEY_CTX *ctx);
 extern int (*EVP_PKEY_paramgen_init)(EVP_PKEY_CTX *ctx);
 extern int (*EVP_PKEY_CTX_set_ec_paramgen_curve_nid)(EVP_PKEY_CTX *ctx, int nid);
 extern int (*EVP_PKEY_paramgen)(EVP_PKEY_CTX *ctx, EVP_PKEY **ppkey);
-extern EVP_PKEY* (*EVP_PKEY_get1_EC_KEY)(EVP_PKEY *pkey);
+extern EC_KEY* (*EVP_PKEY_get1_EC_KEY)(EVP_PKEY *pkey);
 extern const EVP_MD* (*EVP_sha256)(void);
 extern EVP_MD_CTX* (*EVP_MD_CTX_new)(void);
 extern void (*EVP_MD_CTX_free)(EVP_MD_CTX *ctx);

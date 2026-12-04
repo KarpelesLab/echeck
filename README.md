@@ -1,6 +1,20 @@
 # SGX Certificate Checker (echeck)
 
-A utility and library for extracting and validating Intel SGX quotes embedded in X.509 certificates. Available as both a C library with command-line tool and a Go library.
+A utility and library for extracting and validating Intel SGX and TDX attestation quotes, embedded in X.509 certificates (RA-TLS) or as raw quote files. Available as a C library with command-line tool, a Go library, and a Rust crate ([`echeck-rs/`](echeck-rs/)).
+
+## Supported quotes
+
+Intel DCAP quotes with an ECDSA P-256 attestation key:
+
+| Quote version | TEE |
+|---|---|
+| 3 | SGX |
+| 4 | SGX, TDX (TD report 1.0) |
+| 5 | SGX, TDX (TD report 1.0, 1.5 and 1.5 extended) |
+
+EPID quotes (versions 1 and 2) are rejected. Layouts, verification steps and the
+per-language API are described in [docs/QUOTE_FORMATS.md](docs/QUOTE_FORMATS.md);
+real test quotes are in [test/quotes/](test/quotes/README.md).
 
 ## Overview
 
@@ -74,6 +88,9 @@ Where:
 - `-r, --raw`: Output in machine-readable format (key=value)
 - `--mrenclave=<hash>`: Verify the SGX quote has the specified MRENCLAVE value (64 hex characters)
 - `--mrsigner=<hash>`: Verify the SGX quote has the specified MRSIGNER value (64 hex characters)
+- `--mrtd=<hash>`: Verify the TDX quote has the specified MRTD value (96 hex characters)
+- `--quote`: The input is a raw binary quote instead of a certificate (the report data is not checked against a certificate)
+- `--time=<unix seconds>`: Verify the PCK certificate chain at this time instead of now
 
 #### Example Output
 
@@ -136,7 +153,22 @@ Extract an SGX quote from a certificate.
 Perform full end-to-end chain of trust verification of an SGX quote against its certificate.
 
 **`int echeck_verify_quote_measurements(echeck_quote_t *quote, const uint8_t *expected_mrenclave, const uint8_t *expected_mrsigner)`**
-Verify the MRENCLAVE and/or MRSIGNER values of a quote against expected values.
+Verify the MRENCLAVE and/or MRSIGNER values of a quote against expected values (SGX quotes only).
+
+**`echeck_quote_t* echeck_parse_quote(const uint8_t *data, size_t size)`**
+Parse a raw quote (versions 3 to 5, SGX or TDX).
+
+**`int echeck_verify_quote_standalone(echeck_quote_t *quote, echeck_verification_result_t *result)`**
+Verify a raw quote: signature, PCK certificate chain and attestation key certification, without a certificate binding.
+
+**`int echeck_get_quote_details(echeck_quote_t *quote, echeck_quote_details_t *details)`** / **`int echeck_get_td_info(echeck_quote_t *quote, echeck_td_info_t *info)`**
+Header fields of any quote / TD report fields (MRTD, RTMR0-3, ...) of a TDX quote.
+
+**`int echeck_verify_td_measurements(echeck_quote_t *quote, const uint8_t *expected_mrtd)`**
+Verify the MRTD of a TDX quote.
+
+**`void echeck_set_verification_time(time_t t)`**
+Time at which certificate chains are verified (0 = now).
 
 ### Go API
 
@@ -161,6 +193,12 @@ Extracts an SGX quote from an X.509 certificate.
 
 **`VerifyQuote(cert *x509.Certificate, quote *Quote) error`**
 Performs comprehensive verification of an SGX quote against its certificate.
+
+**`VerifyQuoteAt(cert *x509.Certificate, quote *Quote, t time.Time) error`**
+Same as `VerifyQuote`, verifying the PCK certificate chain at time `t`.
+
+**`ParseQuote(data []byte) (*Quote, error)`**
+Parses a raw quote (versions 3 to 5, SGX or TDX). `quote.Verify()` / `quote.VerifyAt(t)` verify it without a certificate binding; `quote.TDReport` holds the TD measurements of TDX quotes and `quote.VerifyTDMeasurements(mrtd)` checks MRTD.
 
 **`GetIntelSGXCertPool() (*x509.CertPool, error)`**
 Returns a certificate pool pre-initialized with Intel's SGX Root CA.
@@ -218,6 +256,7 @@ The tool extracts and displays the following fields from SGX quotes:
 
 - **[BUILD.md](BUILD.md)** - Detailed build instructions for both C and Go libraries
 - **[API_EXAMPLES.md](API_EXAMPLES.md)** - Comprehensive API examples and usage patterns
+- **[docs/QUOTE_FORMATS.md](docs/QUOTE_FORMATS.md)** - Supported quote formats, verification steps and API overview
 
 ## Verification Process Details
 

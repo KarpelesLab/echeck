@@ -41,6 +41,7 @@ X509_STORE_CTX* (*X509_STORE_CTX_new)(void) = NULL;
 void (*X509_STORE_CTX_free)(X509_STORE_CTX *ctx) = NULL;
 int (*X509_STORE_CTX_init)(X509_STORE_CTX *ctx, X509_STORE *store, X509 *x, STACK_OF(X509) *chain) = NULL;
 int (*X509_STORE_CTX_get_error)(X509_STORE_CTX *ctx) = NULL;
+void (*X509_STORE_CTX_set_time)(X509_STORE_CTX *ctx, unsigned long flags, time_t t) = NULL;
 X509_VERIFY_PARAM *(*X509_STORE_get0_param)(X509_STORE *ctx) = NULL;
 int (*X509_VERIFY_PARAM_set_flags)(X509_VERIFY_PARAM *param, unsigned long flags) = NULL;
 
@@ -53,7 +54,7 @@ void (*EVP_PKEY_CTX_free)(EVP_PKEY_CTX *ctx) = NULL;
 int (*EVP_PKEY_paramgen_init)(EVP_PKEY_CTX *ctx) = NULL;
 int (*EVP_PKEY_CTX_set_ec_paramgen_curve_nid)(EVP_PKEY_CTX *ctx, int nid) = NULL;
 int (*EVP_PKEY_paramgen)(EVP_PKEY_CTX *ctx, EVP_PKEY **ppkey) = NULL;
-EVP_PKEY* (*EVP_PKEY_get1_EC_KEY)(EVP_PKEY *pkey) = NULL;
+EC_KEY* (*EVP_PKEY_get1_EC_KEY)(EVP_PKEY *pkey) = NULL;
 const EVP_MD* (*EVP_sha256)(void) = NULL;
 EVP_MD_CTX* (*EVP_MD_CTX_new)(void) = NULL;
 void (*EVP_MD_CTX_free)(EVP_MD_CTX *ctx) = NULL;
@@ -419,6 +420,7 @@ static int load_openssl_symbols(const char *loaded_crypto_path, const char *load
     LOAD_SYMBOL(libcrypto_handle, X509_STORE_CTX_free);
     LOAD_SYMBOL(libcrypto_handle, X509_STORE_CTX_init);
     LOAD_SYMBOL(libcrypto_handle, X509_STORE_CTX_get_error);
+    LOAD_SYMBOL(libcrypto_handle, X509_STORE_CTX_set_time);
     LOAD_SYMBOL(libcrypto_handle, X509_STORE_get0_param);
     LOAD_SYMBOL(libcrypto_handle, X509_VERIFY_PARAM_set_flags);
 

@@ -1,5 +1,7 @@
-// Package echeck provides Intel SGX quote verification for Go applications.
-// It can extract and validate SGX quotes embedded in X.509 certificates.
+// Package echeck verifies Intel DCAP quotes (ECDSA P-256 attestation key) for
+// SGX enclaves and TDX trust domains: quote versions 3, 4 and 5. Quotes can be
+// extracted from X.509 certificates (RA-TLS) and verified against them, or
+// parsed and verified on their own. See docs/QUOTE_FORMATS.md for the formats.
 package echeck
 
 import (
@@ -13,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 )
 
 const (
@@ -111,10 +114,47 @@ type SGXECDSASignatureData struct {
 	// Additional authentication data follows...
 }
 
-// Quote represents an extracted SGX quote with its raw data
+// Quote represents a parsed DCAP quote (version 3, 4 or 5) with its raw data.
+//
+// Quote holds the legacy SGX view of the quote (header fields interpreted as
+// in a v3 quote, and the SGX report body for SGX quotes). For TDX quotes,
+// Quote.ReportBody is zero and TDReport holds the TD report.
 type Quote struct {
-	RawData []byte   // Raw quote data
-	Quote   SGXQuote // Parsed quote structure
+	RawData []byte   // Raw quote data (may include trailing bytes after the signature data)
+	Quote   SGXQuote // Legacy SGX view of the quote
+
+	Version            uint16    // Quote version (3, 4 or 5); same as Quote.Version
+	AttestationKeyType uint16    // Attestation key type (2 = ECDSA P-256)
+	TEEType            uint32    // TEETypeSGX or TEETypeTDX (always TEETypeSGX for v3)
+	BodyType           uint16    // BodyTypeSGX, BodyTypeTD10, BodyTypeTD15 or BodyTypeTD15Ex
+	QESVN              uint16    // Quoting enclave SVN
+	PCESVN             uint16    // Provisioning certification enclave SVN
+	QEVendorID         [16]byte  // Quoting enclave vendor ID
+	UserData           [20]byte  // Header user data
+	TDReport           *TDReport // TD report for TDX quotes, nil for SGX quotes
+
+	signedLen int // length of the signed region (header + body)
+}
+
+// ParseQuote parses a raw DCAP quote (version 3, 4 or 5, ECDSA P-256
+// attestation key). Bytes after the signature data are ignored. The data is
+// copied. Parsing does not verify anything: use Verify or VerifyAt.
+func ParseQuote(data []byte) (*Quote, error) {
+	return parseQuoteData(append([]byte(nil), data...))
+}
+
+// IsTDX reports whether the quote is for a TDX trust domain.
+func (q *Quote) IsTDX() bool {
+	return q.TDReport != nil
+}
+
+// ReportData returns the report data of the quote body: from the SGX report
+// for SGX quotes, from the TD report for TDX quotes.
+func (q *Quote) ReportData() [64]byte {
+	if q.TDReport != nil {
+		return q.TDReport.ReportData
+	}
+	return q.Quote.ReportBody.ReportData
 }
 
 // ExtractQuote extracts an SGX quote from an X.509 certificate
@@ -139,7 +179,7 @@ func ExtractQuote(cert *x509.Certificate) (*Quote, error) {
 	// The quote extension data may be directly the raw bytes or wrapped in ASN.1
 	// Try direct parsing first, then ASN.1 if that fails
 	var rawQuoteData []byte
-	
+
 	// First try to parse as ASN.1 OCTET STRING
 	if _, err := asn1.Unmarshal(quoteData, &rawQuoteData); err != nil {
 		// If ASN.1 parsing fails, use the raw extension data directly
@@ -167,71 +207,22 @@ func ExtractQuote(cert *x509.Certificate) (*Quote, error) {
 	// Extract the actual quote data (after the header)
 	actualQuoteData := rawQuoteData[16 : 16+header.Size]
 
-	// Parse the SGX quote structure
-	quote, err := parseQuote(actualQuoteData)
+	// Parse the quote
+	quote, err := parseQuoteData(actualQuoteData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse SGX quote: %v", err)
+		return nil, fmt.Errorf("failed to parse SGX quote: %w", err)
 	}
-
-	return &Quote{
-		RawData: actualQuoteData,
-		Quote:   *quote,
-	}, nil
-}
-
-// parseQuote parses raw quote data into an SGXQuote structure
-func parseQuote(data []byte) (*SGXQuote, error) {
-	// Check minimum size for the fixed part of the quote
-	minSize := 2 + 2 + 4 + 2 + 2 + 4 + 32 + 384 + 4 // up to signature_len field
-	if len(data) < minSize {
-		return nil, fmt.Errorf("quote data too short: %d bytes, need at least %d", len(data), minSize)
-	}
-
-	quote := &SGXQuote{}
-	offset := 0
-
-	// Parse fixed fields
-	quote.Version = binary.LittleEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	quote.SignType = binary.LittleEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	copy(quote.EPIDGroupID[:], data[offset:offset+4])
-	offset += 4
-
-	quote.QESVN = binary.LittleEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	quote.PCESVN = binary.LittleEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	quote.XEID = binary.LittleEndian.Uint32(data[offset : offset+4])
-	offset += 4
-
-	copy(quote.Basename[:], data[offset:offset+32])
-	offset += 32
-
-	// Parse report body (384 bytes)
-	if err := parseReportBody(data[offset:offset+384], &quote.ReportBody); err != nil {
-		return nil, fmt.Errorf("failed to parse report body: %v", err)
-	}
-	offset += 384
-
-	// Parse signature length
-	quote.SignatureLen = binary.LittleEndian.Uint32(data[offset : offset+4])
-	offset += 4
-
-	// Parse signature data
-	// Use subtraction to avoid integer overflow on 32-bit systems
-	if int(quote.SignatureLen) > len(data)-offset {
-		return nil, fmt.Errorf("signature length (%d) exceeds remaining data (%d)", quote.SignatureLen, len(data)-offset)
-	}
-
-	quote.SignatureData = make([]byte, quote.SignatureLen)
-	copy(quote.SignatureData, data[offset:offset+int(quote.SignatureLen)])
 
 	return quote, nil
+}
+
+// parseQuote parses raw quote data and returns its legacy SGXQuote view.
+func parseQuote(data []byte) (*SGXQuote, error) {
+	q, err := parseQuoteData(data)
+	if err != nil {
+		return nil, err
+	}
+	return &q.Quote, nil
 }
 
 // parseReportBody parses the SGX report body structure
@@ -292,19 +283,26 @@ func parseReportBody(data []byte, reportBody *SGXReportBody) error {
 	return nil
 }
 
-// GetQuoteInfo extracts the essential information from a quote
+// GetQuoteInfo extracts the essential information from a quote. For TDX
+// quotes the SGX fields are zero and ReportData comes from the TD report.
 func (q *Quote) GetQuoteInfo() QuoteInfo {
 	return QuoteInfo{
 		MREnclave:  q.Quote.ReportBody.MREnclave,
 		MRSigner:   q.Quote.ReportBody.MRSigner,
 		ISVProdID:  q.Quote.ReportBody.ISVProdID,
 		ISVSVN:     q.Quote.ReportBody.ISVSVN,
-		ReportData: q.Quote.ReportBody.ReportData,
+		ReportData: q.ReportData(),
 	}
 }
 
-// VerifyMeasurements verifies a quote against expected MRENCLAVE and MRSIGNER values
+// VerifyMeasurements verifies a quote against expected MRENCLAVE and MRSIGNER
+// values (32 bytes each, nil to skip). Comparisons are constant-time. Always
+// returns false for TDX quotes, which have no MRENCLAVE or MRSIGNER.
 func (q *Quote) VerifyMeasurements(expectedMREnclave, expectedMRSigner []byte) bool {
+	if q.IsTDX() || q.TEEType == TEETypeTDX {
+		return false
+	}
+
 	if expectedMREnclave != nil {
 		if len(expectedMREnclave) != 32 {
 			return false
@@ -328,13 +326,24 @@ func (q *Quote) VerifyMeasurements(expectedMREnclave, expectedMRSigner []byte) b
 	return true
 }
 
-// VerifyECDSASignature verifies the ECDSA signature of the quote
+// VerifyTDMeasurements reports whether a TDX quote's MRTD equals expectedMRTD
+// (48 bytes), using a constant-time comparison. Always returns false for SGX
+// quotes.
+func (q *Quote) VerifyTDMeasurements(expectedMRTD []byte) bool {
+	if q.TDReport == nil || len(expectedMRTD) != 48 {
+		return false
+	}
+	return subtle.ConstantTimeCompare(q.TDReport.MRTD[:], expectedMRTD) == 1
+}
+
+// VerifyECDSASignature verifies the quote's ECDSA signature over the signed
+// region (header and body) with the attestation key carried in the quote.
 func (q *Quote) VerifyECDSASignature() error {
-	if q.Quote.Version != 3 {
-		return fmt.Errorf("ECDSA signature verification only supported for quote version 3, got %d", q.Quote.Version)
+	if !isSupportedVersion(q.Quote.Version) {
+		return ErrUnsupportedQuoteVersion{Version: q.Quote.Version}
 	}
 
-	if len(q.Quote.SignatureData) < 64+64+384+64 {
+	if len(q.Quote.SignatureData) < 64+64 {
 		return fmt.Errorf("signature data too short for ECDSA format: %d bytes", len(q.Quote.SignatureData))
 	}
 
@@ -392,20 +401,15 @@ func (q *Quote) createAttestationPublicKey(pubKeyX, pubKeyY []byte) (*ecdsa.Publ
 	return pubKey, nil
 }
 
-// computeQuoteHash computes SHA-256 hash of the quote data up to (but not including) signature_len field
+// computeQuoteHash computes the SHA-256 hash of the signed region: the header
+// and body, up to (but not including) the signature data length field.
 func (q *Quote) computeQuoteHash() ([]byte, error) {
-	// For ECDSA quotes, the hash is computed over everything up to but not including signature_len
-	// Quote structure: version(2) + sign_type(2) + epid_group_id(4) + qe_svn(2) + pce_svn(2) + 
-	//                  xeid(4) + basename(32) + report_body(384) = 432 bytes
-	
-	if len(q.RawData) < 432 {
+	n := q.signedRegionLen()
+	if len(q.RawData) < n {
 		return nil, fmt.Errorf("quote data too short for hash computation: %d bytes", len(q.RawData))
 	}
 
-	// Hash the first 432 bytes (everything up to signature_len field)
-	hashData := q.RawData[0:432]
-	hash := sha256.Sum256(hashData)
-	
+	hash := sha256.Sum256(q.RawData[:n])
 	return hash[:], nil
 }
 
@@ -432,8 +436,8 @@ func (q *Quote) verifyECDSASignature(hash, sigR, sigS []byte, pubKey *ecdsa.Publ
 // and is a valid ECDSA key. This is a basic structural check.
 // For full certification verification, use VerifyAttestationKeyCertification with the PCK certificate.
 func (q *Quote) VerifyAttestationKey() error {
-	if q.Quote.Version != 3 {
-		return fmt.Errorf("attestation key verification only supported for quote version 3, got %d", q.Quote.Version)
+	if !isSupportedVersion(q.Quote.Version) {
+		return ErrUnsupportedQuoteVersion{Version: q.Quote.Version}
 	}
 
 	if len(q.Quote.SignatureData) < 64+64 {
@@ -458,17 +462,17 @@ func (q *Quote) VerifyAttestationKey() error {
 // VerifyAttestationKeyCertification performs the critical cryptographic verification that links
 // the attestation key to Intel's chain of trust. This verifies:
 //
-// 1. QE Report Signature: The QE Report is signed by the PCK certificate's private key,
-//    proving the QE Report was generated by genuine Intel SGX hardware certified by Intel.
+//  1. QE Report Signature: The QE Report is signed by the PCK certificate's private key,
+//     proving the QE Report was generated by genuine Intel SGX hardware certified by Intel.
 //
-// 2. Attestation Key Binding: The QE Report's report_data contains SHA256(attestation_key || auth_data),
-//    proving the attestation key is bound to the certified QE Report.
+//  2. Attestation Key Binding: The QE Report's report_data contains SHA256(attestation_key || auth_data),
+//     proving the attestation key is bound to the certified QE Report.
 //
 // Without these verifications, an attacker could substitute their own attestation key
 // and generate fake quotes that would appear valid.
 func (q *Quote) VerifyAttestationKeyCertification(pckCert *x509.Certificate) error {
-	if q.Quote.Version != 3 {
-		return fmt.Errorf("attestation key certification verification only supported for quote version 3, got %d", q.Quote.Version)
+	if !isSupportedVersion(q.Quote.Version) {
+		return ErrUnsupportedQuoteVersion{Version: q.Quote.Version}
 	}
 
 	if pckCert == nil {
@@ -502,29 +506,15 @@ func (q *Quote) VerifyAttestationKeyCertification(pckCert *x509.Certificate) err
 // verifyQEReportSignature verifies the QE Report signature using the PCK certificate's public key.
 // This proves the QE Report was generated by Intel SGX hardware certified by Intel.
 func (q *Quote) verifyQEReportSignature(pckPubKey *ecdsa.PublicKey) error {
-	sigData := q.Quote.SignatureData
-
-	// QE Report is at offset 128 (after 64 bytes sig + 64 bytes attest_pub_key)
-	// QE Report signature is at offset 512 (after 128 + 384 bytes qe_report)
-	if len(sigData) < 512+64 {
-		return fmt.Errorf("signature data too short for QE Report signature: %d bytes", len(sigData))
+	d, err := q.parseQECertData()
+	if err != nil {
+		return err
 	}
 
-	// Extract QE Report (384 bytes at offset 128)
-	qeReport := sigData[128 : 128+384]
+	qeReportHash := sha256.Sum256(d.qeReport)
+	r := new(big.Int).SetBytes(d.qeReportSig[0:32])
+	s := new(big.Int).SetBytes(d.qeReportSig[32:64])
 
-	// Extract QE Report signature (64 bytes at offset 512)
-	qeReportSigR := sigData[512 : 512+32]
-	qeReportSigS := sigData[512+32 : 512+64]
-
-	// Compute SHA-256 hash of the QE Report
-	qeReportHash := sha256.Sum256(qeReport)
-
-	// Convert signature components to big integers
-	r := new(big.Int).SetBytes(qeReportSigR)
-	s := new(big.Int).SetBytes(qeReportSigS)
-
-	// Verify the ECDSA signature
 	if !ecdsa.Verify(pckPubKey, qeReportHash[:], r, s) {
 		return errors.New("ECDSA signature verification failed")
 	}
@@ -532,45 +522,31 @@ func (q *Quote) verifyQEReportSignature(pckPubKey *ecdsa.PublicKey) error {
 	return nil
 }
 
-// verifyQEReportData verifies that the QE Report's report_data contains the hash of
-// (attestation_key || auth_data). This proves the attestation key is bound to the
-// QE Report certified by Intel.
+// verifyQEReportData verifies that the QE Report's report_data is
+// SHA-256(attestation_key || auth_data) followed by 32 zero bytes. This proves
+// the attestation key is bound to the QE Report certified by Intel.
 func (q *Quote) verifyQEReportData() error {
-	sigData := q.Quote.SignatureData
-
-	// Need to access: attestation key (offset 64), QE report (offset 128), and auth data (offset 576)
-	// Auth data offset: 64 (sig) + 64 (attest_pub_key) + 384 (qe_report) + 64 (qe_report_sig) = 576
-	if len(sigData) < 576+34 { // Need at least auth_data_size (2) + 32 bytes auth_data
-		return fmt.Errorf("signature data too short for auth data: %d bytes", len(sigData))
+	d, err := q.parseQECertData()
+	if err != nil {
+		return err
 	}
 
-	// Extract attestation public key (64 bytes at offset 64)
-	attestPubKey := sigData[64:128]
+	attestPubKey := q.Quote.SignatureData[64:128]
+	qeReportData := d.qeReport[320:384]
 
-	// Extract QE Report's report_data (first 32 bytes at offset 128+320)
-	// Report data is at offset 320 within the report body (384 bytes total)
-	qeReportData := sigData[128+320 : 128+320+32]
-
-	// Parse auth data
-	authDataOffset := 576
-	authDataSize := binary.LittleEndian.Uint16(sigData[authDataOffset : authDataOffset+2])
-	if authDataSize != 0x20 {
-		return fmt.Errorf("unexpected auth data size: 0x%04x (expected 0x0020)", authDataSize)
-	}
-
-	// Extract auth data (32 bytes after the size field)
-	authData := sigData[authDataOffset+2 : authDataOffset+2+32]
-
-	// Compute SHA-256 hash of (attestation_public_key || auth_data)
 	h := sha256.New()
 	h.Write(attestPubKey)
-	h.Write(authData)
+	h.Write(d.authData)
 	expectedHash := h.Sum(nil)
 
-	// Compare with QE Report's report_data (first 32 bytes)
 	// Use constant-time comparison to prevent timing attacks
-	if subtle.ConstantTimeCompare(expectedHash[:32], qeReportData[:32]) != 1 {
+	if subtle.ConstantTimeCompare(expectedHash, qeReportData[:32]) != 1 {
 		return fmt.Errorf("QE Report report_data does not match expected hash of attestation key")
+	}
+	for _, b := range qeReportData[32:] {
+		if b != 0 {
+			return fmt.Errorf("QE Report report_data has non-zero padding")
+		}
 	}
 
 	return nil
@@ -582,9 +558,20 @@ func ComputePublicKeyHash(pubKeyDER []byte) []byte {
 	return hash[:]
 }
 
-// VerifyQuote performs comprehensive verification of an SGX quote against its certificate.
-// Returns nil if verification succeeds, or a specific error if any check fails.
+// VerifyQuote verifies a quote against the certificate it was extracted from,
+// at the current time. See VerifyQuoteAt.
 func VerifyQuote(cert *x509.Certificate, quote *Quote) error {
+	return VerifyQuoteAt(cert, quote, time.Time{})
+}
+
+// VerifyQuoteAt verifies a quote against the certificate it was extracted
+// from, with the PCK certificate chain checked at time t (the zero time means
+// the current time). It checks that the quote's report data is the SHA-256
+// hash of the certificate's public key followed by 32 zero bytes, then
+// performs the checks of Quote.VerifyAt.
+//
+// Returns nil if verification succeeds, or a specific error if any check fails.
+func VerifyQuoteAt(cert *x509.Certificate, quote *Quote, t time.Time) error {
 	if cert == nil || quote == nil {
 		return errors.New("certificate or quote is nil")
 	}
@@ -596,71 +583,82 @@ func VerifyQuote(cert *x509.Certificate, quote *Quote) error {
 	}
 
 	pubKeyHash := sha256.Sum256(pubKeyDER)
+	reportData := quote.ReportData()
 
 	// Check if the first 32 bytes of report data match the public key hash
 	// Use constant-time comparison to prevent timing attacks
-	if subtle.ConstantTimeCompare(quote.Quote.ReportBody.ReportData[:32], pubKeyHash[:]) != 1 {
+	if subtle.ConstantTimeCompare(reportData[:32], pubKeyHash[:]) != 1 {
 		return ErrReportDataMismatch{
 			Expected: pubKeyHash[:],
-			Actual:   quote.Quote.ReportBody.ReportData[:],
+			Actual:   reportData[:],
 		}
 	}
 
 	// Verify the remaining bytes (32-63) of report data are zero (padding)
 	for i := 32; i < 64; i++ {
-		if quote.Quote.ReportBody.ReportData[i] != 0 {
-			return fmt.Errorf("non-zero padding found in report data at position %d: 0x%02x", i, quote.Quote.ReportBody.ReportData[i])
+		if reportData[i] != 0 {
+			return fmt.Errorf("non-zero padding found in report data at position %d: 0x%02x", i, reportData[i])
 		}
 	}
 
-	// Step 2: Basic quote validation
-	if quote.Quote.Version < 3 || len(quote.RawData) <= 432 {
+	return quote.VerifyAt(t)
+}
+
+// Verify verifies the quote on its own, at the current time. See VerifyAt.
+func (q *Quote) Verify() error {
+	return q.VerifyAt(time.Time{})
+}
+
+// VerifyAt verifies the quote on its own (without binding it to a
+// certificate), with the PCK certificate chain checked at time t (the zero
+// time means the current time):
+//
+//  1. the quote version is supported (3, 4 or 5);
+//  2. the ECDSA signature over the header and body verifies with the
+//     attestation key;
+//  3. the PCK certificate chain verifies up to the Intel SGX Root CA;
+//  4. the QE report is signed by the PCK certificate and binds the
+//     attestation key.
+//
+// It does not check the enclave or TD measurements, which the caller must
+// compare, nor TCB status or revocation.
+func (q *Quote) VerifyAt(t time.Time) error {
+	if q == nil {
+		return errors.New("quote is nil")
+	}
+
+	// Step 1: Basic quote validation
+	if !isSupportedVersion(q.Quote.Version) || len(q.RawData) <= q.signedRegionLen() {
 		return ErrInvalidQuoteFormat{
-			Version: quote.Quote.Version,
-			Size:    len(quote.RawData),
+			Version: q.Quote.Version,
+			Size:    len(q.RawData),
 		}
 	}
 
-	// Step 3: ECDSA signature verification - proves quote authenticity
-	// This verifies the cryptographic signature that proves the SGX enclave generated this quote
-	if quote.Quote.Version == 3 {
-		if err := quote.VerifyECDSASignature(); err != nil {
-			return fmt.Errorf("ECDSA signature verification failed: %v", err)
-		}
+	// Step 2: ECDSA signature verification - proves quote authenticity
+	if err := q.VerifyECDSASignature(); err != nil {
+		return fmt.Errorf("ECDSA signature verification failed: %v", err)
 	}
 
-	// Step 4: PCK certificate chain validation - establishes Intel's authority
-	// This proves the quote came from genuine Intel SGX hardware certified by Intel
-	pckChain, err := quote.ExtractPCKCertChain()
+	// Step 3: PCK certificate chain validation - establishes Intel's authority
+	pckChain, err := q.ExtractPCKCertChain()
 	if err != nil {
 		return ErrCertChainVerification{
 			Reason: fmt.Sprintf("failed to extract PCK certificate chain: %v", err),
 		}
 	}
 
-	// Verify the PCK certificate chain against Intel's trusted CAs
-	if err := pckChain.VerifyWithIntelCAs(); err != nil {
+	if err := pckChain.VerifyWithIntelCAsAt(t); err != nil {
 		return ErrCertChainVerification{
 			Reason: err.Error(),
 		}
 	}
 
-	// Step 5: Verify attestation key is valid and extractable (basic structural check)
-	if quote.Quote.Version == 3 {
-		if err := quote.VerifyAttestationKey(); err != nil {
-			return fmt.Errorf("attestation key verification failed: %v", err)
-		}
+	// Step 4: Verify attestation key certification - the QE report is signed
+	// by the PCK key and binds the attestation key.
+	if err := q.VerifyAttestationKeyCertification(pckChain.PCKCert); err != nil {
+		return fmt.Errorf("attestation key certification failed: %v", err)
 	}
 
-	// Step 6: Verify attestation key certification - critical security check
-	// This verifies the QE Report signature and attestation key binding,
-	// proving the attestation key is certified by Intel via the PCK certificate.
-	if quote.Quote.Version == 3 && pckChain.PCKCert != nil {
-		if err := quote.VerifyAttestationKeyCertification(pckChain.PCKCert); err != nil {
-			return fmt.Errorf("attestation key certification failed: %v", err)
-		}
-	}
-
-	// All verification steps passed
 	return nil
 }

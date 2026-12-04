@@ -14,6 +14,17 @@ void echeck_set_verbose_mode(int verbose) {
     global_verbose_flag = verbose ? 1 : 0;
 }
 
+/* Verification time for certificate chains (0 = current time) */
+static time_t verification_time = 0;
+
+void echeck_set_verification_time(time_t t) {
+    verification_time = t;
+}
+
+time_t get_verification_time(void) {
+    return verification_time;
+}
+
 /* Check if verbose mode is enabled */
 int is_verbose_mode(void) {
     return global_verbose_flag;

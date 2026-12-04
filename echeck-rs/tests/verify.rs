@@ -32,20 +32,6 @@ fn expired_or_not_yet_valid_chain_is_rejected() {
 }
 
 #[test]
-fn unsupported_quote_version_is_rejected() {
-    let pem = SAMPLES[0];
-    let mut quote = extract_quote(pem).unwrap();
-    for version in [2, 4, 5] {
-        quote.version = version;
-        let err = verify_quote_at(pem, &quote, VALID_TIME).unwrap_err();
-        assert!(
-            matches!(err, EcheckError::UnsupportedQuoteVersion(v) if v == version),
-            "{err}"
-        );
-    }
-}
-
-#[test]
 fn chain_verifies() {
     let quote = extract_quote(SAMPLES[0]).unwrap();
     let chain = quote.extract_pck_cert_chain().unwrap();
@@ -93,8 +79,8 @@ fn chain_with_wrong_root_is_rejected() {
 #[test]
 fn measurements() {
     let quote = extract_quote(SAMPLES[0]).unwrap();
-    let mr_enclave = quote.report_body.mr_enclave;
-    let mr_signer = quote.report_body.mr_signer;
+    let mr_enclave = quote.sgx_report().unwrap().mr_enclave;
+    let mr_signer = quote.sgx_report().unwrap().mr_signer;
     verify_measurements(&quote, Some(&mr_enclave), Some(&mr_signer)).unwrap();
 
     let mut wrong = mr_enclave;

@@ -15,10 +15,4 @@ typedef struct {
 /* Extract SGX quote extension from a certificate */
 int extract_sgx_quote(void *cert_ptr, sgx_quote_buffer_t *quote_buffer);
 
-/* Compute a hash of the SGX quote body for verification */
-int compute_quote_hash(const sgx_quote_t *quote, unsigned char *hash, unsigned int *hash_len);
-
-/* Parse PEM certificate from quote signature data */
-X509 *parse_quote_cert(const uint8_t *cert_data, size_t cert_data_size);
-
 #endif /* SGX_QUOTE_PARSER_H */

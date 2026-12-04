@@ -33,6 +33,7 @@ set(LIB_SOURCES
     src/lib/sgx_cert_verify.c
     src/lib/ca.c
     src/lib/echeck_quote.c
+    src/lib/quote_format.c
 )
 
 # Add openssl_runtime.c if OPENSSL_RUNTIME_LINK is enabled
@@ -167,11 +168,61 @@ foreach(TEST_FILE ${TEST_FILES})
     )
 endforeach()
 
+# Raw DCAP quote test vectors (SGX and TDX, quote versions 3 to 5), verified at a
+# fixed time inside the validity period of their PCK certificates
+# (see test/quotes/README.md and test/quotes/expected.json)
+set(QUOTE_VALID_AT 1798761600)
+file(GLOB QUOTE_FILES "${CMAKE_SOURCE_DIR}/test/quotes/*.dat")
+list(SORT QUOTE_FILES)
+
+foreach(QUOTE_FILE ${QUOTE_FILES})
+    get_filename_component(QUOTE_NAME ${QUOTE_FILE} NAME_WE)
+    add_test(
+        NAME quote_${QUOTE_NAME}
+        COMMAND echeck --quote --time=${QUOTE_VALID_AT} ${QUOTE_FILE}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    )
+endforeach()
+
+# Library tests on the quote vectors: tampering, malformed headers, API checks
+add_executable(test_quotes src/test/test_quotes.c)
+target_include_directories(test_quotes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(WIN32)
+    target_compile_definitions(test_quotes PRIVATE ECHECK_SHARED_LIBRARY)
+    target_link_libraries(test_quotes PRIVATE libecheck)
+    if(NOT OPENSSL_RUNTIME_LINK)
+        target_link_libraries(test_quotes PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+elseif(NOT OPENSSL_RUNTIME_LINK)
+    target_link_libraries(test_quotes PRIVATE libecheck_static OpenSSL::SSL OpenSSL::Crypto)
+else()
+    target_link_libraries(test_quotes PRIVATE libecheck_static)
+endif()
+add_test(NAME quote_library_checks COMMAND test_quotes ${QUOTE_FILES})
+
+# CLI measurement and time checks
+set(TDX_V4_QUOTE "${CMAKE_SOURCE_DIR}/test/quotes/tdx-v4.dat")
+set(TDX_V4_MRTD "91eb2b44d141d4ece09f0c75c2c53d247a3c68edd7fafe8a3520c942a604a407de03ae6dc5f87f27428b2538873118b7")
+string(REPLACE "0" "1" TDX_V4_WRONG_MRTD "${TDX_V4_MRTD}")
+add_test(NAME cli_mrtd_match
+    COMMAND echeck --quote --time=${QUOTE_VALID_AT} --mrtd=${TDX_V4_MRTD} ${TDX_V4_QUOTE})
+add_test(NAME cli_mrtd_mismatch
+    COMMAND echeck --quote --time=${QUOTE_VALID_AT} --mrtd=${TDX_V4_WRONG_MRTD} ${TDX_V4_QUOTE})
+add_test(NAME cli_mrenclave_on_tdx
+    COMMAND echeck --quote --time=${QUOTE_VALID_AT}
+            --mrenclave=0000000000000000000000000000000000000000000000000000000000000000 ${TDX_V4_QUOTE})
+add_test(NAME cli_quote_expired
+    COMMAND echeck --quote --time=2082758400 ${TDX_V4_QUOTE})
+add_test(NAME cli_certificate_as_quote
+    COMMAND echeck --quote --time=${QUOTE_VALID_AT} ${CMAKE_SOURCE_DIR}/test/sample.pem)
+set_tests_properties(cli_mrtd_mismatch cli_mrenclave_on_tdx cli_quote_expired cli_certificate_as_quote
+    PROPERTIES WILL_FAIL TRUE)
+
 # Custom target to run all tests
 add_custom_target(run_tests
     COMMAND ${CMAKE_COMMAND} -E echo "Running tests on all certificate files in test directory..."
     COMMAND ${CMAKE_COMMAND} -E echo "Using built-in CA certificates"
     COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-    DEPENDS echeck
+    DEPENDS echeck test_quotes
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )

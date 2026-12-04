@@ -1,4 +1,6 @@
-//! SGX Quote parsing and verification.
+//! DCAP quote parsing and verification (versions 3, 4 and 5; SGX and TDX).
+//!
+//! Layout reference: `docs/QUOTE_FORMATS.md` in the echeck repository.
 
 use x509_parser::prelude::*;
 
@@ -6,236 +8,325 @@ use crate::cert::PckCertChain;
 use crate::crypto::{constant_time_compare_32, sha256, sha256_multi, verify_ecdsa_p256};
 use crate::error::{EcheckError, Result};
 use crate::types::{
-    DetailedQuoteInfo, QuoteInfo, SgxAuthData, SgxQuoteHeader, SgxReportBody, SGX_QUOTE_OID,
+    BodyType, DetailedQuoteInfo, QeCertData, QuoteBody, QuoteInfo, Reader, SgxQuoteHeader,
+    SgxReportBody, TdReport, TeeType, SGX_QUOTE_OID,
 };
 
 // Use the external pem crate (not x509_parser's pem module)
 use ::pem as pem_crate;
 
-/// Minimum size for the fixed part of the quote (up to signature_len field)
-const QUOTE_FIXED_SIZE: usize = 2 + 2 + 4 + 2 + 2 + 4 + 32 + 384 + 4; // 436 bytes
+/// Size of the quote header
+const HEADER_SIZE: usize = 48;
 
-/// Size of quote data used for signature verification (up to but not including signature_len)
-const QUOTE_HASH_SIZE: usize = 432;
+/// Attestation key type for ECDSA-256 with P-256
+const ATTESTATION_KEY_TYPE_ECDSA_P256: u16 = 2;
 
-/// Minimum signature data size for ECDSA format
-const MIN_ECDSA_SIG_SIZE: usize = 64 + 64 + 384 + 64; // 576 bytes
+/// Certification data type "QE report certification data" (v4/v5 signature data)
+const CERT_TYPE_QE_REPORT: u16 = 6;
 
-/// Offset to auth data within signature data
-const AUTH_DATA_OFFSET: usize = 576;
-
-/// Represents an extracted and parsed SGX quote
+/// A parsed DCAP quote (version 3, 4 or 5; SGX or TDX; ECDSA P-256 attestation key).
+///
+/// Parsing checks the structure only; use [`Quote::verify_at`] (or
+/// [`verify_quote_at`](crate::verify_quote_at) for a quote from a certificate)
+/// to check its signatures.
 #[derive(Debug, Clone)]
 pub struct Quote {
-    /// Raw quote data (after header)
-    pub raw_data: Vec<u8>,
-    /// Quote version
-    pub version: u16,
-    /// Signature type
-    pub sign_type: u16,
-    /// EPID Group ID (4 bytes)
-    pub epid_group_id: [u8; 4],
-    /// QE SVN (for v3 quotes)
-    pub qe_svn: u16,
-    /// PCE SVN (for v3 quotes)
-    pub pce_svn: u16,
-    /// Extended Enclave ID
-    pub xeid: u32,
-    /// Basename (32 bytes)
-    pub basename: [u8; 32],
-    /// Report body containing measurements
-    pub report_body: SgxReportBody,
-    /// Length of signature data
-    pub signature_len: u32,
-    /// Signature data (variable length)
-    pub signature_data: Vec<u8>,
+    raw_data: Vec<u8>,
+    version: u16,
+    attestation_key_type: u16,
+    tee_type: TeeType,
+    body_type: BodyType,
+    qe_svn: u16,
+    pce_svn: u16,
+    qe_vendor_id: [u8; 16],
+    user_data: [u8; 20],
+    body: QuoteBody,
+    /// Length of the signed region (header and body, up to the signature data length)
+    signed_len: usize,
+    signature_data: Vec<u8>,
+    signature: [u8; 64],
+    attestation_key: [u8; 64],
+    qe_cert_data: QeCertData,
+}
+
+fn malformed(msg: String) -> EcheckError {
+    EcheckError::MalformedQuote(msg)
 }
 
 impl Quote {
-    /// Parse quote from raw bytes (after header extraction)
+    /// Parse a quote from its binary encoding.
+    ///
+    /// Bytes after the signature data are ignored (some TDX quotes are padded).
+    ///
+    /// # Errors
+    /// [`EcheckError::UnsupportedQuoteVersion`] for versions other than 3, 4 and 5,
+    /// [`EcheckError::UnsupportedAttestationKeyType`] for keys other than ECDSA
+    /// P-256, [`EcheckError::UnsupportedTeeType`] / [`EcheckError::UnsupportedBodyType`]
+    /// for unknown TEE or body types, and [`EcheckError::MalformedQuote`] for
+    /// anything else that does not match the format.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        if data.len() < QUOTE_FIXED_SIZE {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: data.len(),
-                expected: QUOTE_FIXED_SIZE,
-            });
+        let mut r = Reader::new(data);
+        let version = r.u16("quote version").map_err(malformed)?;
+        if !(3..=5).contains(&version) {
+            return Err(EcheckError::UnsupportedQuoteVersion(version));
         }
+        let attestation_key_type = r.u16("attestation key type").map_err(malformed)?;
+        if attestation_key_type != ATTESTATION_KEY_TYPE_ECDSA_P256 {
+            return Err(EcheckError::UnsupportedAttestationKeyType(
+                attestation_key_type,
+            ));
+        }
+        let tee_code = r.u32("TEE type").map_err(malformed)?;
+        let qe_svn = r.u16("QE SVN").map_err(malformed)?;
+        let pce_svn = r.u16("PCE SVN").map_err(malformed)?;
+        let qe_vendor_id = r.array::<16>("QE vendor ID").map_err(malformed)?;
+        let user_data = r.array::<20>("user data").map_err(malformed)?;
 
-        let mut offset = 0;
+        // Version 3 is SGX only; its TEE type field is reserved
+        let tee_type = if version == 3 {
+            TeeType::Sgx
+        } else {
+            TeeType::from_code(tee_code).ok_or(EcheckError::UnsupportedTeeType(tee_code))?
+        };
 
-        // Parse version
-        let version = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-
-        // Parse sign_type
-        let sign_type = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-
-        // Parse EPID group ID
-        let mut epid_group_id = [0u8; 4];
-        epid_group_id.copy_from_slice(&data[offset..offset + 4]);
-        offset += 4;
-
-        // Parse QE SVN
-        let qe_svn = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-
-        // Parse PCE SVN
-        let pce_svn = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-
-        // Parse XEID
-        let xeid = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]);
-        offset += 4;
-
-        // Parse basename
-        let mut basename = [0u8; 32];
-        basename.copy_from_slice(&data[offset..offset + 32]);
-        offset += 32;
-
-        // Parse report body (384 bytes)
-        let report_body =
-            SgxReportBody::from_bytes(&data[offset..offset + 384]).ok_or_else(|| {
-                EcheckError::QuoteDataTooShort {
-                    actual: data.len() - offset,
-                    expected: 384,
+        let body_type = match version {
+            3 => BodyType::SgxEnclaveReport,
+            4 => match tee_type {
+                TeeType::Sgx => BodyType::SgxEnclaveReport,
+                TeeType::Tdx => BodyType::TdReport10,
+            },
+            _ => {
+                let code = r.u16("body type").map_err(malformed)?;
+                let size = r.u32("body size").map_err(malformed)?;
+                let body_type =
+                    BodyType::from_code(code).ok_or(EcheckError::UnsupportedBodyType(code))?;
+                if size as usize != body_type.size() {
+                    return Err(malformed(format!(
+                        "body type {} has size {}, expected {}",
+                        code,
+                        size,
+                        body_type.size()
+                    )));
                 }
-            })?;
-        offset += 384;
+                if body_type.tee_type() != tee_type {
+                    return Err(malformed(format!(
+                        "body type {} does not match TEE type {}",
+                        code, tee_type
+                    )));
+                }
+                body_type
+            }
+        };
 
-        // Parse signature length
-        let signature_len = u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]);
-        offset += 4;
+        let body_bytes = r.take(body_type.size(), "quote body").map_err(malformed)?;
+        let body = match body_type {
+            BodyType::SgxEnclaveReport => {
+                QuoteBody::Sgx(SgxReportBody::from_bytes(body_bytes).unwrap())
+            }
+            _ => QuoteBody::Td(TdReport::parse(body_bytes, body_type)),
+        };
+        let signed_len = HEADER_SIZE + if version == 5 { 6 } else { 0 } + body_type.size();
 
-        // Validate signature length
-        let remaining = data.len() - offset;
-        if (signature_len as usize) > remaining {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: remaining,
-                expected: signature_len as usize,
-            });
-        }
+        let sig_len = r.u32("signature data length").map_err(malformed)? as usize;
+        let signature_data = r
+            .take(sig_len, "signature data")
+            .map_err(malformed)?
+            .to_vec();
 
-        // Extract signature data
-        let signature_data = data[offset..offset + signature_len as usize].to_vec();
+        let mut s = Reader::new(&signature_data);
+        let signature = s.array::<64>("quote signature").map_err(malformed)?;
+        let attestation_key = s.array::<64>("attestation key").map_err(malformed)?;
+        let qe_block = if version == 3 {
+            s.take(signature_data.len() - 128, "QE certification data")
+                .map_err(malformed)?
+        } else {
+            let cert_type = s.u16("certification data type").map_err(malformed)?;
+            if cert_type != CERT_TYPE_QE_REPORT {
+                return Err(malformed(format!(
+                    "unsupported certification data type {} (expected {})",
+                    cert_type, CERT_TYPE_QE_REPORT
+                )));
+            }
+            let len = s.u32("certification data size").map_err(malformed)? as usize;
+            s.take(len, "QE report certification data")
+                .map_err(malformed)?
+        };
+        let qe_cert_data = QeCertData::parse(qe_block).map_err(malformed)?;
 
         Ok(Self {
             raw_data: data.to_vec(),
             version,
-            sign_type,
-            epid_group_id,
+            attestation_key_type,
+            tee_type,
+            body_type,
             qe_svn,
             pce_svn,
-            xeid,
-            basename,
-            report_body,
-            signature_len,
+            qe_vendor_id,
+            user_data,
+            body,
+            signed_len,
             signature_data,
+            signature,
+            attestation_key,
+            qe_cert_data,
         })
     }
 
-    /// Get essential quote information
-    pub fn get_info(&self) -> QuoteInfo {
-        QuoteInfo::new(
-            &self.report_body.mr_enclave,
-            &self.report_body.mr_signer,
-            self.report_body.isv_prod_id,
-            self.report_body.isv_svn,
-            Some(&self.report_body.report_data),
-        )
+    /// The quote as given to [`Quote::from_bytes`], including any trailing bytes.
+    pub fn raw_data(&self) -> &[u8] {
+        &self.raw_data
     }
 
-    /// Get detailed quote information
+    /// Quote version (3, 4 or 5).
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    /// Attestation key type (always 2, ECDSA P-256).
+    pub fn attestation_key_type(&self) -> u16 {
+        self.attestation_key_type
+    }
+
+    /// TEE that produced the quote.
+    pub fn tee_type(&self) -> TeeType {
+        self.tee_type
+    }
+
+    /// Kind of report in the quote body.
+    pub fn body_type(&self) -> BodyType {
+        self.body_type
+    }
+
+    /// Quoting enclave security version number.
+    pub fn qe_svn(&self) -> u16 {
+        self.qe_svn
+    }
+
+    /// Provisioning certification enclave security version number.
+    pub fn pce_svn(&self) -> u16 {
+        self.pce_svn
+    }
+
+    /// Quoting enclave vendor ID.
+    pub fn qe_vendor_id(&self) -> &[u8; 16] {
+        &self.qe_vendor_id
+    }
+
+    /// User data from the quote header (set by the quoting enclave).
+    pub fn user_data(&self) -> &[u8; 20] {
+        &self.user_data
+    }
+
+    /// Decoded quote body.
+    pub fn body(&self) -> &QuoteBody {
+        &self.body
+    }
+
+    /// The SGX enclave report, for SGX quotes.
+    pub fn sgx_report(&self) -> Option<&SgxReportBody> {
+        match &self.body {
+            QuoteBody::Sgx(r) => Some(r),
+            QuoteBody::Td(_) => None,
+        }
+    }
+
+    /// The TD report, for TDX quotes.
+    pub fn td_report(&self) -> Option<&TdReport> {
+        match &self.body {
+            QuoteBody::Td(r) => Some(r),
+            QuoteBody::Sgx(_) => None,
+        }
+    }
+
+    /// Report data of the enclave or TD (64 bytes).
+    pub fn report_data(&self) -> &[u8; 64] {
+        match &self.body {
+            QuoteBody::Sgx(r) => &r.report_data,
+            QuoteBody::Td(r) => &r.report_data,
+        }
+    }
+
+    /// Signature data (quote signature, attestation key, QE certification data).
+    pub fn signature_data(&self) -> &[u8] {
+        &self.signature_data
+    }
+
+    /// Measurements as hex strings.
+    pub fn get_info(&self) -> QuoteInfo {
+        QuoteInfo::new(&self.body)
+    }
+
+    /// Header information.
     pub fn get_detailed_info(&self) -> DetailedQuoteInfo {
         DetailedQuoteInfo {
             version: self.version,
-            sign_type: self.sign_type,
-            qe_svn: if self.version == 3 {
-                Some(self.qe_svn)
-            } else {
-                None
-            },
-            pce_svn: if self.version == 3 {
-                Some(self.pce_svn)
-            } else {
-                None
-            },
+            attestation_key_type: self.attestation_key_type,
+            tee_type: self.tee_type,
+            body_type: self.body_type.code(),
+            qe_svn: self.qe_svn,
+            pce_svn: self.pce_svn,
             raw_data_size: self.raw_data.len(),
         }
     }
 
-    /// Verify ECDSA signature of the quote
+    /// Verify the quote at the current system time: see [`Quote::verify_at`].
     ///
-    /// Only supported for quote version 3
-    pub fn verify_ecdsa_signature(&self) -> Result<()> {
-        if self.version != 3 {
-            return Err(EcheckError::UnsupportedQuoteVersion(self.version));
-        }
-
-        if self.signature_data.len() < MIN_ECDSA_SIG_SIZE {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: self.signature_data.len(),
-                expected: MIN_ECDSA_SIG_SIZE,
-            });
-        }
-
-        // Extract signature components (r, s) - 64 bytes at offset 0
-        let signature_rs: [u8; 64] = self.signature_data[0..64]
-            .try_into()
-            .map_err(|_| EcheckError::CryptoError("Failed to extract signature".into()))?;
-
-        // Extract attestation public key (x, y) - 64 bytes at offset 64
-        let public_key_xy: [u8; 64] = self.signature_data[64..128]
-            .try_into()
-            .map_err(|_| EcheckError::CryptoError("Failed to extract public key".into()))?;
-
-        // The message to verify is the first 432 bytes of the quote
-        // (everything up to but not including signature_len)
-        if self.raw_data.len() < QUOTE_HASH_SIZE {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: self.raw_data.len(),
-                expected: QUOTE_HASH_SIZE,
-            });
-        }
-
-        let message = &self.raw_data[0..QUOTE_HASH_SIZE];
-
-        // Verify the ECDSA signature
-        verify_ecdsa_p256(&public_key_xy, message, &signature_rs)
+    /// Not available on `wasm32-unknown-unknown`, which has no system clock.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn verify(&self) -> Result<()> {
+        self.verify_at(crate::unix_time_now()?)
     }
 
-    /// Verify measurements against expected values
+    /// Verify the quote at the given time (seconds since the Unix epoch).
     ///
-    /// Uses constant-time comparison to prevent timing attacks.
+    /// Checks the quote signature, the PCK certificate chain up to the Intel SGX
+    /// Root CA, and the certification of the attestation key by the PCK
+    /// certificate. It does not check what the report data contains: for a quote
+    /// from a certificate, use [`verify_quote_at`](crate::verify_quote_at), which
+    /// also binds the report data to the certificate's key.
+    pub fn verify_at(&self, unix_time: i64) -> Result<()> {
+        self.verify_ecdsa_signature()?;
+        let pck_chain = self.extract_pck_cert_chain()?;
+        pck_chain.verify_with_intel_ca_at(unix_time)?;
+        self.verify_attestation_key_certification(&pck_chain.pck_public_key()?)
+    }
+
+    /// Verify the quote's ECDSA signature with its attestation key.
+    pub fn verify_ecdsa_signature(&self) -> Result<()> {
+        verify_ecdsa_p256(
+            &self.attestation_key,
+            &self.raw_data[..self.signed_len],
+            &self.signature,
+        )
+    }
+
+    /// Check MRENCLAVE and/or MRSIGNER of an SGX quote (constant-time).
+    ///
+    /// `None` skips that check. Returns [`EcheckError::WrongTeeType`] for a TDX quote.
     pub fn verify_measurements(
         &self,
         expected_mr_enclave: Option<&[u8; 32]>,
         expected_mr_signer: Option<&[u8; 32]>,
     ) -> Result<()> {
+        let report = self.sgx_report().ok_or(EcheckError::WrongTeeType {
+            expected: TeeType::Sgx,
+            actual: self.tee_type,
+        })?;
+
         if let Some(expected) = expected_mr_enclave {
-            if !constant_time_compare_32(&self.report_body.mr_enclave, expected) {
+            if !constant_time_compare_32(&report.mr_enclave, expected) {
                 return Err(EcheckError::MrEnclaveMismatch {
                     expected: *expected,
-                    actual: self.report_body.mr_enclave,
+                    actual: report.mr_enclave,
                 });
             }
         }
 
         if let Some(expected) = expected_mr_signer {
-            if !constant_time_compare_32(&self.report_body.mr_signer, expected) {
+            if !constant_time_compare_32(&report.mr_signer, expected) {
                 return Err(EcheckError::MrSignerMismatch {
                     expected: *expected,
-                    actual: self.report_body.mr_signer,
+                    actual: report.mr_signer,
                 });
             }
         }
@@ -243,116 +334,74 @@ impl Quote {
         Ok(())
     }
 
-    /// Extract PCK certificate chain from signature data
-    pub fn extract_pck_cert_chain(&self) -> Result<PckCertChain> {
-        if self.version != 3 {
-            return Err(EcheckError::UnsupportedQuoteVersion(self.version));
-        }
-
-        if self.signature_data.len() < AUTH_DATA_OFFSET + SgxAuthData::HEADER_SIZE {
-            return Err(EcheckError::InvalidAuthData(
-                "Signature data too short for auth data".into(),
-            ));
-        }
-
-        // Parse auth data starting at offset 576
-        let auth_data = SgxAuthData::from_bytes(&self.signature_data[AUTH_DATA_OFFSET..])
-            .ok_or_else(|| EcheckError::InvalidAuthData("Failed to parse auth data".into()))?;
-
-        // Parse certificates from the PEM data
-        PckCertChain::from_pem(&auth_data.cert_data)
-    }
-
-    /// Verify QE Report signature using PCK certificate's public key
+    /// Check MRTD of a TDX quote (constant-time).
     ///
-    /// This proves the QE Report was generated by Intel SGX hardware certified by Intel.
-    pub fn verify_qe_report_signature(&self, pck_public_key: &[u8; 64]) -> Result<()> {
-        if self.signature_data.len() < MIN_ECDSA_SIG_SIZE {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: self.signature_data.len(),
-                expected: MIN_ECDSA_SIG_SIZE,
-            });
-        }
-
-        // QE Report is at offset 128 (after 64 bytes sig + 64 bytes attest_pub_key)
-        // QE Report is 384 bytes
-        let qe_report = &self.signature_data[128..128 + 384];
-
-        // QE Report signature is at offset 512 (after 128 + 384)
-        let qe_report_sig: [u8; 64] = self.signature_data[512..576].try_into().map_err(|_| {
-            EcheckError::CryptoError("Failed to extract QE report signature".into())
+    /// Returns [`EcheckError::WrongTeeType`] for an SGX quote.
+    pub fn verify_td_measurements(&self, expected_mr_td: &[u8; 48]) -> Result<()> {
+        let report = self.td_report().ok_or(EcheckError::WrongTeeType {
+            expected: TeeType::Tdx,
+            actual: self.tee_type,
         })?;
-
-        // Verify the ECDSA signature over the QE Report
-        verify_ecdsa_p256(pck_public_key, qe_report, &qe_report_sig)
-            .map_err(|_| EcheckError::AttestationKeyVerificationFailed(
-                "QE Report signature verification failed - attestation key is NOT certified by Intel".into()
-            ))
-    }
-
-    /// Verify that the attestation key is bound to the QE Report
-    ///
-    /// Verifies that QE Report's report_data contains SHA256(attestation_key || auth_data).
-    pub fn verify_qe_report_data(&self) -> Result<()> {
-        if self.signature_data.len() < AUTH_DATA_OFFSET + 34 {
-            return Err(EcheckError::QuoteDataTooShort {
-                actual: self.signature_data.len(),
-                expected: AUTH_DATA_OFFSET + 34,
+        if !crate::crypto::constant_time_compare(&report.mr_td, expected_mr_td) {
+            return Err(EcheckError::MrTdMismatch {
+                expected: *expected_mr_td,
+                actual: report.mr_td,
             });
         }
+        Ok(())
+    }
 
-        // Extract attestation public key (64 bytes at offset 64)
-        let attest_pub_key = &self.signature_data[64..128];
+    /// Extract the PCK certificate chain from the QE certification data.
+    pub fn extract_pck_cert_chain(&self) -> Result<PckCertChain> {
+        PckCertChain::from_pem(&self.qe_cert_data.pck_chain_pem)
+    }
 
-        // Extract QE Report's report_data (first 32 bytes at offset 128+320)
-        // Report data is at offset 320 within the report body
-        let qe_report_data = &self.signature_data[128 + 320..128 + 320 + 32];
+    /// Verify the QE report signature with the PCK certificate's public key (`x || y`).
+    ///
+    /// This proves the QE report was generated by Intel hardware certified by Intel.
+    pub fn verify_qe_report_signature(&self, pck_public_key: &[u8; 64]) -> Result<()> {
+        verify_ecdsa_p256(
+            pck_public_key,
+            &self.qe_cert_data.qe_report,
+            &self.qe_cert_data.qe_report_sig,
+        )
+        .map_err(|_| {
+            EcheckError::AttestationKeyVerificationFailed(
+                "QE report signature verification failed - attestation key is NOT certified by Intel"
+                    .into(),
+            )
+        })
+    }
 
-        // Parse auth data size
-        let auth_data_size = u16::from_le_bytes([
-            self.signature_data[AUTH_DATA_OFFSET],
-            self.signature_data[AUTH_DATA_OFFSET + 1],
-        ]);
+    /// Verify that the QE report binds the attestation key.
+    ///
+    /// The QE report's report data must be
+    /// `SHA-256(attestation key || QE authentication data)` followed by 32 zero bytes.
+    pub fn verify_qe_report_data(&self) -> Result<()> {
+        let qe_report_data = &self.qe_cert_data.qe_report[320..384];
+        let expected_hash = sha256_multi(&[&self.attestation_key, &self.qe_cert_data.auth_data]);
 
-        if auth_data_size != 0x0020 {
-            return Err(EcheckError::InvalidAuthData(format!(
-                "Unexpected auth data size: 0x{:04x} (expected 0x0020)",
-                auth_data_size
-            )));
-        }
-
-        // Extract auth data (32 bytes after the size field)
-        let auth_data = &self.signature_data[AUTH_DATA_OFFSET + 2..AUTH_DATA_OFFSET + 2 + 32];
-
-        // Compute SHA-256 hash of (attestation_public_key || auth_data)
-        let expected_hash = sha256_multi(&[attest_pub_key, auth_data]);
-
-        // Compare with QE Report's report_data (first 32 bytes)
-        if !constant_time_compare_32(qe_report_data.try_into().unwrap(), &expected_hash) {
+        if !constant_time_compare_32(qe_report_data[..32].try_into().unwrap(), &expected_hash)
+            || qe_report_data[32..].iter().any(|&b| b != 0)
+        {
             return Err(EcheckError::AttestationKeyVerificationFailed(
-                "QE Report report_data does not match expected hash of attestation key".into(),
+                "QE report data does not match the hash of the attestation key".into(),
             ));
         }
 
         Ok(())
     }
 
-    /// Verify attestation key certification
-    ///
-    /// This performs the critical cryptographic verification that links
-    /// the attestation key to Intel's chain of trust.
+    /// Verify the certification of the attestation key by the PCK certificate:
+    /// [`verify_qe_report_signature`](Self::verify_qe_report_signature), then
+    /// [`verify_qe_report_data`](Self::verify_qe_report_data).
     pub fn verify_attestation_key_certification(&self, pck_public_key: &[u8; 64]) -> Result<()> {
-        // Step 1: Verify the QE Report signature
         self.verify_qe_report_signature(pck_public_key)?;
-
-        // Step 2: Verify the attestation key binding
-        self.verify_qe_report_data()?;
-
-        Ok(())
+        self.verify_qe_report_data()
     }
 }
 
-/// Extract an SGX quote from an X.509 certificate (DER encoded)
+/// Extract the quote from an X.509 certificate (DER encoded).
 pub fn extract_quote_from_der(cert_der: &[u8]) -> Result<Quote> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
         EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e))
@@ -361,7 +410,7 @@ pub fn extract_quote_from_der(cert_der: &[u8]) -> Result<Quote> {
     extract_quote_from_x509(&cert)
 }
 
-/// Extract an SGX quote from an X.509 certificate (PEM encoded)
+/// Extract the quote from an X.509 certificate (PEM encoded).
 pub fn extract_quote_from_pem(cert_pem: &[u8]) -> Result<Quote> {
     let pems = pem_crate::parse_many(cert_pem)
         .map_err(|e| EcheckError::PemParseError(format!("Failed to parse PEM: {}", e)))?;
@@ -381,81 +430,50 @@ pub fn extract_quote_from_pem(cert_pem: &[u8]) -> Result<Quote> {
     extract_quote_from_der(p.contents())
 }
 
-/// Extract an SGX quote from a parsed X.509 certificate
+/// Extract the quote from a parsed X.509 certificate
 fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
-    // Look for the SGX quote extension
-    let mut quote_data = None;
+    let quote_data = cert
+        .extensions()
+        .iter()
+        .find(|ext| ext.oid.to_string() == SGX_QUOTE_OID)
+        .map(|ext| ext.value)
+        .ok_or_else(|| EcheckError::QuoteExtensionNotFound(SGX_QUOTE_OID.to_string()))?;
 
-    for ext in cert.extensions() {
-        if ext.oid.to_string() == SGX_QUOTE_OID {
-            quote_data = Some(ext.value);
-            break;
-        }
-    }
-
-    let quote_data =
-        quote_data.ok_or_else(|| EcheckError::QuoteExtensionNotFound(SGX_QUOTE_OID.to_string()))?;
-
-    // The quote extension data may be wrapped in ASN.1 OCTET STRING
-    // Try to parse as ASN.1 first, then use raw data if that fails
+    // The quote extension data may be wrapped in an ASN.1 OCTET STRING
     let raw_quote_data = match der_parser::parse_der(quote_data) {
-        Ok((_, obj)) => {
-            if let Ok(data) = obj.as_slice() {
-                data.to_vec()
-            } else {
-                quote_data.to_vec()
-            }
-        }
-        Err(_) => quote_data.to_vec(),
+        Ok((_, obj)) => obj.as_slice().unwrap_or(quote_data),
+        Err(_) => quote_data,
     };
 
-    // Check minimum size for header
-    if raw_quote_data.len() < SgxQuoteHeader::SIZE {
-        return Err(EcheckError::QuoteDataTooShort {
-            actual: raw_quote_data.len(),
-            expected: SgxQuoteHeader::SIZE,
-        });
-    }
-
-    // Parse the header
     let header =
-        SgxQuoteHeader::from_bytes(&raw_quote_data).ok_or(EcheckError::QuoteDataTooShort {
+        SgxQuoteHeader::from_bytes(raw_quote_data).ok_or(EcheckError::QuoteDataTooShort {
             actual: raw_quote_data.len(),
             expected: SgxQuoteHeader::SIZE,
         })?;
 
-    // Verify size makes sense
-    let data_start = SgxQuoteHeader::SIZE;
-    let data_end = data_start + header.size as usize;
-
-    if data_end > raw_quote_data.len() {
+    let available = raw_quote_data.len() - SgxQuoteHeader::SIZE;
+    if header.size as usize > available {
         return Err(EcheckError::QuoteDataTooShort {
-            actual: raw_quote_data.len() - data_start,
+            actual: available,
             expected: header.size as usize,
         });
     }
 
-    // Extract the actual quote data (after the header)
-    let actual_quote_data = &raw_quote_data[data_start..data_end];
-
-    // Parse the quote
-    Quote::from_bytes(actual_quote_data)
+    Quote::from_bytes(
+        &raw_quote_data[SgxQuoteHeader::SIZE..SgxQuoteHeader::SIZE + header.size as usize],
+    )
 }
 
-/// Verify report data matches certificate public key hash
+/// Verify that the quote's report data is the SHA-256 hash of the certificate's
+/// public key followed by 32 zero bytes.
 pub(crate) fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
         EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e))
     })?;
 
-    // Get the public key in DER format
-    let pub_key_der = cert.public_key().raw;
-
-    // Compute SHA-256 hash of the public key
-    let pub_key_hash = sha256(pub_key_der);
-
-    // Check if the first 32 bytes of report data match the public key hash
-    let report_data_hash: [u8; 32] = quote.report_body.report_data[0..32].try_into().unwrap();
+    let pub_key_hash = sha256(cert.public_key().raw);
+    let report_data = quote.report_data();
+    let report_data_hash: [u8; 32] = report_data[0..32].try_into().unwrap();
 
     if !constant_time_compare_32(&report_data_hash, &pub_key_hash) {
         return Err(EcheckError::ReportDataMismatch {
@@ -464,30 +482,11 @@ pub(crate) fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
         });
     }
 
-    // Verify the remaining bytes (32-63) are zero (padding)
-    for (i, &value) in quote.report_body.report_data.iter().enumerate().skip(32) {
+    for (i, &value) in report_data.iter().enumerate().skip(32) {
         if value != 0 {
             return Err(EcheckError::NonZeroPadding { position: i, value });
         }
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_quote_fixed_size() {
-        // version(2) + sign_type(2) + epid_group_id(4) + qe_svn(2) + pce_svn(2) +
-        // xeid(4) + basename(32) + report_body(384) + signature_len(4) = 436
-        assert_eq!(QUOTE_FIXED_SIZE, 436);
-    }
-
-    #[test]
-    fn test_quote_hash_size() {
-        // Everything up to but not including signature_len
-        assert_eq!(QUOTE_HASH_SIZE, 432);
-    }
 }

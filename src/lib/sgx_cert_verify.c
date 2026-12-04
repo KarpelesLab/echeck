@@ -6,6 +6,7 @@
 #include "echeck.h"
 #include "echeck_internal.h"
 #include "sgx_cert_verify.h"
+#include "sgx_utils.h"
 /* OpenSSL headers are accessed through openssl_runtime.h included in common.h */
 
 /* Initialize the certificate verification result structure */
@@ -18,62 +19,22 @@ void init_cert_verification_result(sgx_cert_verification_result_t *result) {
 }
 
 /* Extract the PCK certificate chain from the quote */
-int extract_pck_cert_chain(const sgx_quote_t *quote, sgx_cert_verification_result_t *result) {
-    /* First, ensure this is a v3 ECDSA quote */
-    if (quote->version != 3) {
-        fprintf(stderr, "Error: PCK certificate chain extraction only supported for ECDSA Quote v3\n");
+int extract_pck_cert_chain(const dcap_quote_t *quote, sgx_cert_verification_result_t *result) {
+    const uint8_t *cert_data;
+    uint32_t cert_data_size;
+
+    if (!quote || !result || !quote->pck_chain) {
+        fprintf(stderr, "Error: Quote has no PCK certificate chain\n");
         return 0;
     }
 
-    /* Get signature length and validate it's reasonable */
-    uint32_t signature_len = quote->signature_len;
+    /* PEM reading below inspects the OpenSSL error queue to detect the end of the
+     * chain: start from an empty queue so earlier failures don't leak in */
+    ERR_clear_error();
 
-    /* Navigate to the authentication data section */
-    /* 64 bytes sig + 64 bytes attest_pub_key + sizeof(sgx_report_body_t) + 64 bytes qe_report_sig */
-    uint32_t auth_data_offset = 64 + 64 + sizeof(sgx_report_body_t) + 64;
-
-    /* Bounds check: ensure signature_len is large enough to contain auth_data header */
-    /* Auth data header: auth_data_size(2) + auth_data(32) + cert_type(2) + cert_data_size(4) = 40 bytes */
-    uint32_t min_sig_len = auth_data_offset + 40;
-    if (signature_len < min_sig_len) {
-        fprintf(stderr, "Error: Signature data too short for auth data header: %u < %u\n",
-                signature_len, min_sig_len);
-        return 0;
-    }
-
-    /* Get the signature data (located after the quote body) */
-    uint32_t sig_data_offset = offsetof(sgx_quote_t, signature_len) + sizeof(uint32_t);
-    const sgx_ql_ecdsa_sig_data_t *sig_data = (const sgx_ql_ecdsa_sig_data_t *)(((const uint8_t *)quote) + sig_data_offset);
-
-    /* Get the auth data structure */
-    const sgx_ql_auth_data_t *auth_data = (const sgx_ql_auth_data_t *)(((const uint8_t *)sig_data) + auth_data_offset);
-
-    /* Verify we have valid auth data */
-    if (auth_data->auth_data_size != 0x20) {
-        fprintf(stderr, "Error: Unexpected auth data size: 0x%04x (expected 0x0020)\n", auth_data->auth_data_size);
-        return 0;
-    }
-
-    /* Check cert type */
-    if (auth_data->cert_type != 0x0005) {
-        fprintf(stderr, "Error: Unexpected certificate type: 0x%04x (expected 0x0005)\n", auth_data->cert_type);
-        return 0;
-    }
-
-    /* Get the PCK certificate data size and validate bounds */
-    uint32_t cert_data_size = auth_data->cert_data_size;
-
-    /* Bounds check: ensure signature_len contains the full certificate data */
-    uint32_t cert_data_end = auth_data_offset + 40 + cert_data_size;
-    if (signature_len < cert_data_end) {
-        fprintf(stderr, "Error: Signature data too short for certificate data: %u < %u\n",
-                signature_len, cert_data_end);
-        return 0;
-    }
-
-    const uint8_t *cert_data = auth_data->cert_data;
-
-    /* Validate cert_data_size before casting to int for BIO_new_mem_buf */
+    /* The parser guarantees the chain lies inside the quote and is at most 64 KiB */
+    cert_data = quote->pck_chain;
+    cert_data_size = (uint32_t)quote->pck_chain_len;
     if (cert_data_size == 0 || cert_data_size > INT_MAX) {
         fprintf(stderr, "Error: Invalid certificate data size: %u\n", cert_data_size);
         return 0;
@@ -254,6 +215,11 @@ int verify_pck_cert_chain_internal(sgx_cert_verification_result_t *result, STACK
         return 0;
     }
 
+    /* Verify at the configured time (default: current time) */
+    if (get_verification_time() != 0) {
+        X509_STORE_CTX_set_time(ctx, 0, get_verification_time());
+    }
+
     /* Perform the verification */
     int verify_result = X509_verify_cert(ctx);
 
@@ -289,14 +255,9 @@ int verify_pck_cert_chain_internal(sgx_cert_verification_result_t *result, STACK
  * Without these verifications, an attacker could substitute their own attestation key
  * and generate fake quotes that would appear valid.
  */
-int verify_attestation_key_internal(const sgx_quote_t *quote, sgx_cert_verification_result_t *result) {
-    if (!result->pck_cert) {
+int verify_attestation_key_internal(const dcap_quote_t *quote, sgx_cert_verification_result_t *result) {
+    if (!quote || !result->pck_cert) {
         fprintf(stderr, "Error: No PCK certificate to verify against\n");
-        return 0;
-    }
-
-    if (quote->version != 3) {
-        fprintf(stderr, "Error: Attestation key certification verification only supported for ECDSA Quote v3\n");
         return 0;
     }
 

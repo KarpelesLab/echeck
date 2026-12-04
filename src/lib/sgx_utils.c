@@ -5,10 +5,10 @@
 
 #include "echeck.h"
 #include "echeck_internal.h"
+#include "sgx_utils.h"
 /* OpenSSL headers are accessed through openssl_runtime.h included in common.h */
 
-/* Compute a hash of the quote for verification
- * This function only outputs when verbose mode is active */
+/* Dump a buffer (first 32 bytes) in verbose mode */
 void dump_buffer(const char *name, const unsigned char *data, size_t len) {
     if (is_verbose_mode()) {
         fprintf(stderr, "%s (%zu bytes): ", name, len);
@@ -20,40 +20,14 @@ void dump_buffer(const char *name, const unsigned char *data, size_t len) {
     }
 }
 
-/* Extract the attestation key from the quote signature data */
-int extract_attestation_key(const sgx_quote_t *quote, EVP_PKEY **out_key) {
-    /* First, ensure this is a v3 ECDSA quote */
-    if (!quote || !out_key) {
-        fprintf(stderr, "Invalid parameters for attestation key extraction\n");
+/* Build a P-256 public key from raw x || y coordinates (64 bytes, big-endian).
+ * The point is validated to be on the curve. */
+int ec_pubkey_from_xy(const uint8_t *xy, EVP_PKEY **out_key) {
+    if (!xy || !out_key) {
+        fprintf(stderr, "Invalid parameters for public key construction\n");
         return 0;
     }
 
-    if (quote->version != 3) {
-        fprintf(stderr, "Attestation key extraction only supported for ECDSA Quote v3\n");
-        return 0;
-    }
-
-    /* Bounds check: signature must contain at least sig (64) + attest_pub_key (64) = 128 bytes
-     * This validates that sig_data pointer arithmetic below will access valid memory */
-    uint32_t min_sig_len = 64 + 64;
-    if (quote->signature_len < min_sig_len) {
-        fprintf(stderr, "Error: Signature data too short for attestation key: %u < %u\n",
-                quote->signature_len, min_sig_len);
-        return 0;
-    }
-
-    /* Get the signature data (located after the quote body)
-     * SAFETY: The bounds check above ensures signature_len >= 128, which covers
-     * the sig (64 bytes) and attest_pub_key (64 bytes) fields we access below */
-    uint32_t sig_data_offset = offsetof(sgx_quote_t, signature_len) + sizeof(uint32_t);
-    const sgx_ql_ecdsa_sig_data_t *sig_data = (const sgx_ql_ecdsa_sig_data_t *)(((const uint8_t *)quote) + sig_data_offset);
-
-    /* The attestation public key is in the attest_pub_key field */
-    /* This is a 64-byte buffer containing the x,y coordinates of the EC point */
-    const uint8_t *pub_key_raw = sig_data->attest_pub_key;
-    
-    /* Attestation key components processing (formerly debug output) */
-    
     /* Create EVP_PKEY context for creating keys with the modern API */
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
     if (!ctx) {
@@ -112,8 +86,8 @@ int extract_attestation_key(const sgx_quote_t *quote, EVP_PKEY **out_key) {
     }
     
     /* Convert the raw X and Y coordinates to BIGNUMs */
-    BIGNUM *x = BN_bin2bn(pub_key_raw, 32, NULL);
-    BIGNUM *y = BN_bin2bn(pub_key_raw + 32, 32, NULL);
+    BIGNUM *x = BN_bin2bn(xy, 32, NULL);
+    BIGNUM *y = BN_bin2bn(xy + 32, 32, NULL);
     
     if (!x || !y) {
         print_openssl_error("Failed to convert key coordinates to BIGNUMs");
@@ -166,299 +140,97 @@ int extract_attestation_key(const sgx_quote_t *quote, EVP_PKEY **out_key) {
     EC_KEY_free(ec_key);
     EVP_PKEY_free(params);
     
-    if (is_verbose_mode()) {
-        fprintf(stderr, "Successfully extracted attestation public key\n");
-    }
-
     /* Set the output parameter */
     *out_key = pkey;
     return 1;
 }
 
-/* Extract and parse ECDSA signature from quote */
-int extract_ecdsa_signature(const sgx_quote_t *quote, 
-                          unsigned char **sig_r, unsigned int *sig_r_len,
-                          unsigned char **sig_s, unsigned int *sig_s_len) {
-    /* First, ensure this is a v3 ECDSA quote */
-    if (quote->version != 3) {
-        fprintf(stderr, "Signature extraction only supported for ECDSA Quote v3\n");
+
+/* Verify an ECDSA P-256 signature (r || s, 64 bytes) over SHA-256(message) */
+int verify_ecdsa_p256_rs(const uint8_t *message, size_t message_len,
+                         const uint8_t *sig_rs, EVP_PKEY *pubkey) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+
+    if (!message || !sig_rs || !pubkey) {
         return 0;
     }
-
-    /* Bounds check: signature must contain at least 64 bytes for the ECDSA signature (R + S) */
-    if (quote->signature_len < 64) {
-        fprintf(stderr, "Error: Signature data too short for ECDSA signature: %u < 64\n",
-                quote->signature_len);
+    if (!SHA256(message, message_len, hash)) {
+        print_openssl_error("Failed to compute SHA-256");
         return 0;
     }
-
-    /* Get the signature data (located after the quote body)
-     * SAFETY: The bounds check above ensures signature_len >= 64, which covers
-     * the sig (64 bytes) field we access below for R and S components */
-    uint32_t sig_data_offset = offsetof(sgx_quote_t, signature_len) + sizeof(uint32_t);
-    const sgx_ql_ecdsa_sig_data_t *sig_data = (const sgx_ql_ecdsa_sig_data_t *)(((const uint8_t *)quote) + sig_data_offset);
-
-    /* The signature is in the sig field - first 32 bytes are R, next 32 bytes are S */
-    const uint8_t *sig_raw = sig_data->sig;
-    
-    /* Print signature components for debugging */
-    if (is_verbose_mode()) {
-        fprintf(stderr, "[ECDSA Signature Components]\n");
-        fprintf(stderr, "R: ");
-        for (int i = 0; i < 32; i++) {
-            fprintf(stderr, "%02x", sig_raw[i]);
-        }
-        fprintf(stderr, "\n");
-    }
-
-    if (is_verbose_mode()) {
-        fprintf(stderr, "S: ");
-        for (int i = 0; i < 32; i++) {
-            fprintf(stderr, "%02x", sig_raw[i + 32]);
-        }
-        fprintf(stderr, "\n");
-    }
-    
-    /* Allocate memory for the signature components */
-    *sig_r = (unsigned char *)malloc(32);
-    *sig_s = (unsigned char *)malloc(32);
-    
-    if (!*sig_r || !*sig_s) {
-        fprintf(stderr, "Failed to allocate memory for signature components\n");
-        if (*sig_r) free(*sig_r);
-        if (*sig_s) free(*sig_s);
-        *sig_r = *sig_s = NULL;
-        return 0;
-    }
-    
-    /* Copy the signature components */
-    memcpy(*sig_r, sig_raw, 32);
-    memcpy(*sig_s, sig_raw + 32, 32);
-    *sig_r_len = *sig_s_len = 32;
-    
-    return 1;
+    return verify_quote_signature_raw(hash, SHA256_DIGEST_LENGTH, sig_rs, 32, sig_rs + 32, 32, pubkey);
 }
 
-/* Function to compute the hash of the quote for signature verification */
-int compute_quote_hash_for_sig(const sgx_quote_t *quote, unsigned char *hash, unsigned int *hash_len) {
-    /* Create a new hash context */
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) {
-        print_openssl_error("Failed to create hash context");
+/* Verify the quote signature (signed region) with the attestation key in the quote */
+int verify_quote_ecdsa_signature(const dcap_quote_t *quote) {
+    EVP_PKEY *attest_key = NULL;
+    int result;
+
+    if (!quote || !quote->attest_key || !quote->quote_sig) {
         return 0;
     }
-    
-    /* Initialize the hash context with SHA256 */
-    if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1) {
-        print_openssl_error("Failed to initialize hash context");
-        EVP_MD_CTX_free(mdctx);
+    if (!ec_pubkey_from_xy(quote->attest_key, &attest_key)) {
+        fprintf(stderr, "Error: Invalid attestation public key in quote\n");
         return 0;
     }
-    
-    /* In SGX ECDSA quote v3, the hash is computed over everything up to but not including the signature_len field */
-    size_t data_len = offsetof(sgx_quote_t, signature_len);
-    
-    /* Add data to the hash */
-    if (EVP_DigestUpdate(mdctx, quote, data_len) != 1) {
-        print_openssl_error("Failed to update hash");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    
-    /* Compute the final hash */
-    if (EVP_DigestFinal_ex(mdctx, hash, hash_len) != 1) {
-        print_openssl_error("Failed to finalize hash");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    
-    /* Hash computation complete */
-    
-    /* Clean up */
-    EVP_MD_CTX_free(mdctx);
-    return 1;
+    dump_buffer("Quote signature", quote->quote_sig, 64);
+    /* The signed region is the header and body: everything before the signature data length */
+    result = verify_ecdsa_p256_rs(quote->data, quote->signed_len,
+                                  quote->quote_sig, attest_key);
+    EVP_PKEY_free(attest_key);
+    return result;
 }
 
-/* Verify QE Report signature using the PCK certificate's public key
- * This is the critical step that links the attestation key to Intel's chain of trust.
+/* Verify the QE Report signature with the PCK certificate's public key.
  *
  * The QE Report signature proves that:
  * 1. The QE Report was generated by genuine Intel SGX hardware
  * 2. The PCK certificate (signed by Intel) vouches for this specific QE Report
  * 3. The attestation key hash in the QE Report's report_data is certified by Intel
  */
-int verify_qe_report_signature(const sgx_quote_t *quote, EVP_PKEY *pck_pubkey) {
-    if (!quote || !pck_pubkey) {
+int verify_qe_report_signature(const dcap_quote_t *quote, EVP_PKEY *pck_pubkey) {
+    int result;
+
+    if (!quote || !quote->qe_report || !pck_pubkey) {
         fprintf(stderr, "Invalid parameters for QE report signature verification\n");
         return 0;
     }
 
-    if (quote->version != 3) {
-        fprintf(stderr, "QE report signature verification only supported for ECDSA Quote v3\n");
-        return 0;
-    }
-
-    /* Bounds check: signature must contain at least the ECDSA sig data structure
-     * 64 (sig) + 64 (attest_pub_key) + 384 (qe_report) + 64 (qe_report_sig) = 576 bytes */
-    uint32_t min_sig_len = 64 + 64 + sizeof(sgx_report_body_t) + 64;
-    if (quote->signature_len < min_sig_len) {
-        fprintf(stderr, "Error: Signature data too short for QE report verification: %u < %u\n",
-                quote->signature_len, min_sig_len);
-        return 0;
-    }
-
-    /* Get the signature data structure
-     * SAFETY: The bounds check above ensures signature_len >= 576, which covers
-     * sig (64) + attest_pub_key (64) + qe_report (384) + qe_report_sig (64) bytes */
-    uint32_t sig_data_offset = offsetof(sgx_quote_t, signature_len) + sizeof(uint32_t);
-    const sgx_ql_ecdsa_sig_data_t *sig_data = (const sgx_ql_ecdsa_sig_data_t *)(((const uint8_t *)quote) + sig_data_offset);
-
-    /* Extract QE Report signature components (r, s) from qe_report_sig field */
-    const uint8_t *qe_sig_r = sig_data->qe_report_sig;
-    const uint8_t *qe_sig_s = sig_data->qe_report_sig + 32;
-
-    if (is_verbose_mode()) {
-        fprintf(stderr, "[QE Report Signature Verification]\n");
-        fprintf(stderr, "QE Report Signature R: ");
-        for (int i = 0; i < 32; i++) {
-            fprintf(stderr, "%02x", qe_sig_r[i]);
+    dump_buffer("QE Report signature", quote->qe_report_sig, 64);
+    result = verify_ecdsa_p256_rs(quote->qe_report, DCAP_SGX_REPORT_SIZE, quote->qe_report_sig, pck_pubkey);
+    if (result) {
+        if (is_verbose_mode()) {
+            fprintf(stderr, "QE Report signature verification: PASSED\n");
         }
-        fprintf(stderr, "\n");
-        fprintf(stderr, "QE Report Signature S: ");
-        for (int i = 0; i < 32; i++) {
-            fprintf(stderr, "%02x", qe_sig_s[i]);
-        }
-        fprintf(stderr, "\n");
-    }
-
-    /* Compute SHA-256 hash of the QE Report (384 bytes) */
-    unsigned char qe_report_hash[SHA256_DIGEST_LENGTH];
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) {
-        print_openssl_error("Failed to create hash context for QE report");
-        return 0;
-    }
-
-    if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1 ||
-        EVP_DigestUpdate(mdctx, &sig_data->qe_report, sizeof(sgx_report_body_t)) != 1 ||
-        EVP_DigestFinal_ex(mdctx, qe_report_hash, NULL) != 1) {
-        print_openssl_error("Failed to compute QE report hash");
-        EVP_MD_CTX_free(mdctx);
-        return 0;
-    }
-    EVP_MD_CTX_free(mdctx);
-
-    if (is_verbose_mode()) {
-        fprintf(stderr, "QE Report Hash: ");
-        for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-            fprintf(stderr, "%02x", qe_report_hash[i]);
-        }
-        fprintf(stderr, "\n");
-    }
-
-    /* Create ECDSA_SIG from r,s components */
-    ECDSA_SIG *qe_sig = ECDSA_SIG_new();
-    if (!qe_sig) {
-        print_openssl_error("Failed to create ECDSA_SIG for QE report");
-        return 0;
-    }
-
-    BIGNUM *r = BN_bin2bn(qe_sig_r, 32, NULL);
-    BIGNUM *s = BN_bin2bn(qe_sig_s, 32, NULL);
-
-    if (!r || !s) {
-        print_openssl_error("Failed to convert QE signature components to BIGNUMs");
-        if (r) BN_free(r);
-        if (s) BN_free(s);
-        ECDSA_SIG_free(qe_sig);
-        return 0;
-    }
-
-    if (ECDSA_SIG_set0(qe_sig, r, s) != 1) {
-        print_openssl_error("Failed to set QE signature components");
-        BN_free(r);
-        BN_free(s);
-        ECDSA_SIG_free(qe_sig);
-        return 0;
-    }
-    /* Note: r and s are now owned by qe_sig, don't free them separately */
-
-    /* Verify using EC_KEY method */
-    int result = 0;
-    EC_KEY *ec_key = EVP_PKEY_get1_EC_KEY(pck_pubkey);
-    if (ec_key) {
-        int ec_result = ECDSA_do_verify(qe_report_hash, SHA256_DIGEST_LENGTH, qe_sig, ec_key);
-        if (ec_result == 1) {
-            result = 1;
-            if (is_verbose_mode()) {
-                fprintf(stderr, "QE Report signature verification: PASSED\n");
-            }
-        } else if (ec_result == 0) {
-            fprintf(stderr, "Error: QE Report signature verification FAILED - signature invalid\n");
-        } else {
-            print_openssl_error("Error during QE Report signature verification");
-        }
-        EC_KEY_free(ec_key);
     } else {
-        print_openssl_error("Failed to extract EC_KEY from PCK certificate");
+        fprintf(stderr, "Error: QE Report signature verification FAILED - signature invalid\n");
     }
-
-    ECDSA_SIG_free(qe_sig);
     return result;
 }
 
-/* Verify that the QE Report's report_data contains the hash of (attestation_key || auth_data)
- * This proves the attestation key is bound to the QE Report certified by Intel
- */
-int verify_qe_report_data(const sgx_quote_t *quote) {
-    if (!quote) {
+/* Verify that the QE Report's report_data is SHA256(attestation_key || auth_data)
+ * followed by 32 zero bytes. This proves the attestation key is bound to the
+ * QE Report certified by Intel. */
+int verify_qe_report_data(const dcap_quote_t *quote) {
+    unsigned char expected_hash[SHA256_DIGEST_LENGTH];
+    const uint8_t *qe_report_data;
+    EVP_MD_CTX *mdctx;
+    int i;
+
+    if (!quote || !quote->qe_report || !quote->attest_key) {
         fprintf(stderr, "Invalid parameters for QE report data verification\n");
         return 0;
     }
 
-    if (quote->version != 3) {
-        fprintf(stderr, "QE report data verification only supported for ECDSA Quote v3\n");
-        return 0;
-    }
-
-    /* Navigate to auth data section */
-    /* Offset: 64 (sig) + 64 (attest_pub_key) + 384 (qe_report) + 64 (qe_report_sig) = 576 */
-    uint32_t auth_data_offset = 64 + 64 + sizeof(sgx_report_body_t) + 64;
-
-    /* Bounds check: signature must contain at least auth_data header
-     * auth_data_size(2) + auth_data(32) = 34 bytes minimum after offset */
-    uint32_t min_sig_len = auth_data_offset + 34;
-    if (quote->signature_len < min_sig_len) {
-        fprintf(stderr, "Error: Signature data too short for auth data: %u < %u\n",
-                quote->signature_len, min_sig_len);
-        return 0;
-    }
-
-    /* Get the signature data structure
-     * SAFETY: The bounds check above ensures signature_len >= auth_data_offset + 34,
-     * which covers all fields up through auth_data_size(2) + auth_data(32) bytes */
-    uint32_t sig_data_offset = offsetof(sgx_quote_t, signature_len) + sizeof(uint32_t);
-    const sgx_ql_ecdsa_sig_data_t *sig_data = (const sgx_ql_ecdsa_sig_data_t *)(((const uint8_t *)quote) + sig_data_offset);
-
-    const sgx_ql_auth_data_t *auth_data = (const sgx_ql_auth_data_t *)(((const uint8_t *)sig_data) + auth_data_offset);
-
-    /* Verify auth data size */
-    if (auth_data->auth_data_size != 0x20) {
-        fprintf(stderr, "Error: Unexpected auth data size: 0x%04x (expected 0x0020)\n", auth_data->auth_data_size);
-        return 0;
-    }
-
-    /* Compute SHA-256 hash of (attestation_public_key || auth_data) */
-    unsigned char expected_hash[SHA256_DIGEST_LENGTH];
-    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    mdctx = EVP_MD_CTX_new();
     if (!mdctx) {
         print_openssl_error("Failed to create hash context for attestation key binding");
         return 0;
     }
-
     if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1 ||
-        EVP_DigestUpdate(mdctx, sig_data->attest_pub_key, 64) != 1 ||
-        EVP_DigestUpdate(mdctx, auth_data->auth_data, 32) != 1 ||
+        EVP_DigestUpdate(mdctx, quote->attest_key, 64) != 1 ||
+        (quote->auth_data_len > 0 &&
+         EVP_DigestUpdate(mdctx, quote->auth_data, quote->auth_data_len) != 1) ||
         EVP_DigestFinal_ex(mdctx, expected_hash, NULL) != 1) {
         print_openssl_error("Failed to compute attestation key binding hash");
         EVP_MD_CTX_free(mdctx);
@@ -466,31 +238,25 @@ int verify_qe_report_data(const sgx_quote_t *quote) {
     }
     EVP_MD_CTX_free(mdctx);
 
-    if (is_verbose_mode()) {
-        fprintf(stderr, "[QE Report Data Verification]\n");
-        fprintf(stderr, "Expected hash (SHA256(attest_key||auth_data)): ");
-        for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-            fprintf(stderr, "%02x", expected_hash[i]);
-        }
-        fprintf(stderr, "\n");
-        fprintf(stderr, "QE Report report_data (first 32 bytes): ");
-        for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
-            fprintf(stderr, "%02x", sig_data->qe_report.report_data[i]);
-        }
-        fprintf(stderr, "\n");
-    }
+    qe_report_data = quote->qe_report + SGX_REPORT_REPORTDATA_OFFSET;
+    print_hex("Expected hash (SHA256(attest_key||auth_data))", expected_hash, SHA256_DIGEST_LENGTH);
+    print_hex("QE Report report_data", qe_report_data, 64);
 
-    /* Compare with QE Report's report_data (first 32 bytes)
-     * Use constant-time comparison to prevent timing attacks */
-    if (CRYPTO_memcmp(expected_hash, sig_data->qe_report.report_data, SHA256_DIGEST_LENGTH) != 0) {
+    /* Constant-time comparison to prevent timing attacks */
+    if (CRYPTO_memcmp(expected_hash, qe_report_data, SHA256_DIGEST_LENGTH) != 0) {
         fprintf(stderr, "Error: QE Report report_data does not match expected hash of attestation key\n");
         return 0;
+    }
+    for (i = SHA256_DIGEST_LENGTH; i < 64; i++) {
+        if (qe_report_data[i] != 0) {
+            fprintf(stderr, "Error: QE Report report_data has non-zero padding\n");
+            return 0;
+        }
     }
 
     if (is_verbose_mode()) {
         fprintf(stderr, "QE Report data verification: PASSED (attestation key is properly bound)\n");
     }
-
     return 1;
 }
 
