@@ -10,10 +10,6 @@ use crate::types::TeeType;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum EcheckError {
-    /// Certificate is empty or invalid
-    #[error("certificate is empty or invalid")]
-    InvalidCertificate,
-
     /// SGX quote extension not found in certificate
     #[error("SGX quote extension not found in certificate (OID: {0})")]
     QuoteExtensionNotFound(String),

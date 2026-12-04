@@ -111,6 +111,7 @@ pub(crate) fn u32_at(data: &[u8], offset: usize) -> u32 {
 
 /// SGX enclave report (384 bytes): the quote body of SGX quotes, and the QE report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SgxReportBody {
     /// Security version of the CPU
     pub cpu_svn: [u8; 16],
@@ -182,6 +183,7 @@ impl SgxReportBody {
 /// report (885 bytes) the fields past the 1.5 layout are not decoded, but are
 /// part of [`Quote::raw_data`](crate::Quote::raw_data).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TdReport {
     /// TEE TCB security version numbers
     pub tee_tcb_svn: [u8; 16],
@@ -220,6 +222,15 @@ impl TdReport {
     pub const SIZE_15: usize = 648;
     /// Size of an extended TD report 1.5
     pub const SIZE_15_EX: usize = 885;
+
+    /// Parse a TD report of the given body type from its binary encoding.
+    ///
+    /// Returns `None` if `body_type` is not a TD report type or `data` is
+    /// shorter than `body_type.size()`.
+    pub fn from_bytes(data: &[u8], body_type: BodyType) -> Option<Self> {
+        (body_type.tee_type() == TeeType::Tdx && data.len() >= body_type.size())
+            .then(|| Self::parse(data, body_type))
+    }
 
     /// Parse a TD report; `data` must hold at least `body_type.size()` bytes
     /// and `body_type` must be a TD report type.
@@ -263,6 +274,7 @@ pub enum QuoteBody {
 
 /// Quote measurements as hex strings, for display and serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QuoteInfo {
     /// TEE type
     pub tee_type: TeeType,
@@ -361,6 +373,7 @@ impl QuoteInfo {
 
 /// Quote header information, for display and serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct DetailedQuoteInfo {
     /// Quote version (3, 4 or 5)
     pub version: u16,
