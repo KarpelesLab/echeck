@@ -27,7 +27,7 @@ collateral) are not checked either.
 
 ```toml
 [dependencies]
-echeck = { version = "1", default-features = false }
+echeck = { version = "0.1", default-features = false }
 ```
 
 `default-features = false` leaves out the CLI's dependencies (`clap`, `serde_json`).
