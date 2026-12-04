@@ -5,7 +5,9 @@ use x509_parser::prelude::*;
 use crate::cert::PCKCertChain;
 use crate::crypto::{constant_time_compare_32, sha256, sha256_multi, verify_ecdsa_p256};
 use crate::error::{EcheckError, Result};
-use crate::types::{DetailedQuoteInfo, QuoteInfo, SGXAuthData, SGXQuoteHeader, SGXReportBody, SGX_QUOTE_OID};
+use crate::types::{
+    DetailedQuoteInfo, QuoteInfo, SGXAuthData, SGXQuoteHeader, SGXReportBody, SGX_QUOTE_OID,
+};
 
 // Use the external pem crate (not x509_parser's pem module)
 use ::pem as pem_crate;
@@ -83,7 +85,12 @@ impl Quote {
         offset += 2;
 
         // Parse XEID
-        let xeid = u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]);
+        let xeid = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]);
         offset += 4;
 
         // Parse basename
@@ -92,10 +99,12 @@ impl Quote {
         offset += 32;
 
         // Parse report body (384 bytes)
-        let report_body = SGXReportBody::from_bytes(&data[offset..offset + 384])
-            .ok_or_else(|| EcheckError::QuoteDataTooShort {
-                actual: data.len() - offset,
-                expected: 384,
+        let report_body =
+            SGXReportBody::from_bytes(&data[offset..offset + 384]).ok_or_else(|| {
+                EcheckError::QuoteDataTooShort {
+                    actual: data.len() - offset,
+                    expected: 384,
+                }
             })?;
         offset += 384;
 
@@ -151,8 +160,16 @@ impl Quote {
         DetailedQuoteInfo {
             version: self.version,
             sign_type: self.sign_type,
-            qe_svn: if self.version == 3 { Some(self.qe_svn) } else { None },
-            pce_svn: if self.version == 3 { Some(self.pce_svn) } else { None },
+            qe_svn: if self.version == 3 {
+                Some(self.qe_svn)
+            } else {
+                None
+            },
+            pce_svn: if self.version == 3 {
+                Some(self.pce_svn)
+            } else {
+                None
+            },
             raw_data_size: self.raw_data.len(),
         }
     }
@@ -262,9 +279,9 @@ impl Quote {
         let qe_report = &self.signature_data[128..128 + 384];
 
         // QE Report signature is at offset 512 (after 128 + 384)
-        let qe_report_sig: [u8; 64] = self.signature_data[512..576]
-            .try_into()
-            .map_err(|_| EcheckError::CryptoError("Failed to extract QE report signature".into()))?;
+        let qe_report_sig: [u8; 64] = self.signature_data[512..576].try_into().map_err(|_| {
+            EcheckError::CryptoError("Failed to extract QE report signature".into())
+        })?;
 
         // Verify the ECDSA signature over the QE Report
         verify_ecdsa_p256(pck_public_key, qe_report, &qe_report_sig)
@@ -311,10 +328,7 @@ impl Quote {
         let expected_hash = sha256_multi(&[attest_pub_key, auth_data]);
 
         // Compare with QE Report's report_data (first 32 bytes)
-        if !constant_time_compare_32(
-            qe_report_data.try_into().unwrap(),
-            &expected_hash,
-        ) {
+        if !constant_time_compare_32(qe_report_data.try_into().unwrap(), &expected_hash) {
             return Err(EcheckError::AttestationKeyVerificationFailed(
                 "QE Report report_data does not match expected hash of attestation key".into(),
             ));
@@ -340,8 +354,9 @@ impl Quote {
 
 /// Extract an SGX quote from an X.509 certificate (DER encoded)
 pub fn extract_quote_from_der(cert_der: &[u8]) -> Result<Quote> {
-    let (_, cert) = X509Certificate::from_der(cert_der)
-        .map_err(|e| EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e)))?;
+    let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+        EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e))
+    })?;
 
     extract_quote_from_x509(&cert)
 }
@@ -351,7 +366,9 @@ pub fn extract_quote_from_pem(cert_pem: &[u8]) -> Result<Quote> {
     let pems = pem_crate::parse_many(cert_pem)
         .map_err(|e| EcheckError::PemParseError(format!("Failed to parse PEM: {}", e)))?;
 
-    let p = pems.into_iter().next()
+    let p = pems
+        .into_iter()
+        .next()
         .ok_or_else(|| EcheckError::PemParseError("No PEM data found".into()))?;
 
     if p.tag() != "CERTIFICATE" {
@@ -376,9 +393,8 @@ fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
         }
     }
 
-    let quote_data = quote_data.ok_or_else(|| {
-        EcheckError::QuoteExtensionNotFound(SGX_QUOTE_OID.to_string())
-    })?;
+    let quote_data =
+        quote_data.ok_or_else(|| EcheckError::QuoteExtensionNotFound(SGX_QUOTE_OID.to_string()))?;
 
     // The quote extension data may be wrapped in ASN.1 OCTET STRING
     // Try to parse as ASN.1 first, then use raw data if that fails
@@ -402,8 +418,8 @@ fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
     }
 
     // Parse the header
-    let header = SGXQuoteHeader::from_bytes(&raw_quote_data)
-        .ok_or_else(|| EcheckError::QuoteDataTooShort {
+    let header =
+        SGXQuoteHeader::from_bytes(&raw_quote_data).ok_or(EcheckError::QuoteDataTooShort {
             actual: raw_quote_data.len(),
             expected: SGXQuoteHeader::SIZE,
         })?;
@@ -428,8 +444,9 @@ fn extract_quote_from_x509(cert: &X509Certificate) -> Result<Quote> {
 
 /// Verify report data matches certificate public key hash
 pub fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
-    let (_, cert) = X509Certificate::from_der(cert_der)
-        .map_err(|e| EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e)))?;
+    let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+        EcheckError::X509ParseError(format!("Failed to parse certificate: {:?}", e))
+    })?;
 
     // Get the public key in DER format
     let pub_key_der = cert.public_key().raw;
@@ -438,9 +455,7 @@ pub fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
     let pub_key_hash = sha256(pub_key_der);
 
     // Check if the first 32 bytes of report data match the public key hash
-    let report_data_hash: [u8; 32] = quote.report_body.report_data[0..32]
-        .try_into()
-        .unwrap();
+    let report_data_hash: [u8; 32] = quote.report_body.report_data[0..32].try_into().unwrap();
 
     if !constant_time_compare_32(&report_data_hash, &pub_key_hash) {
         return Err(EcheckError::ReportDataMismatch {
@@ -450,12 +465,9 @@ pub fn verify_report_data(cert_der: &[u8], quote: &Quote) -> Result<()> {
     }
 
     // Verify the remaining bytes (32-63) are zero (padding)
-    for i in 32..64 {
-        if quote.report_body.report_data[i] != 0 {
-            return Err(EcheckError::NonZeroPadding {
-                position: i,
-                value: quote.report_body.report_data[i],
-            });
+    for (i, &value) in quote.report_body.report_data.iter().enumerate().skip(32) {
+        if value != 0 {
+            return Err(EcheckError::NonZeroPadding { position: i, value });
         }
     }
 

@@ -4,11 +4,11 @@
 //! embedded in X.509 certificates.
 
 use clap::Parser;
-use x509_parser::prelude::FromDer;
 use echeck::{extract_quote, verify_quote, EcheckError, Quote};
 use serde::Serialize;
 use std::io::{self, Read};
 use std::process::ExitCode;
+use x509_parser::prelude::FromDer;
 
 /// Version information
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -18,7 +18,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "echeck")]
 #[command(author = "KarpelesLab")]
 #[command(version = VERSION)]
-#[command(about = "SGX Certificate Checker - Verify Intel SGX quotes embedded in X.509 certificates")]
+#[command(
+    about = "SGX Certificate Checker - Verify Intel SGX quotes embedded in X.509 certificates"
+)]
 #[command(long_about = r#"
 A utility for extracting and validating Intel SGX quotes embedded in X.509 certificates.
 
@@ -174,10 +176,9 @@ fn main() -> ExitCode {
 
     // Verify measurements if provided
     if expected_mrenclave.is_some() || expected_mrsigner.is_some() {
-        if let Err(e) = quote.verify_measurements(
-            expected_mrenclave.as_ref(),
-            expected_mrsigner.as_ref(),
-        ) {
+        if let Err(e) =
+            quote.verify_measurements(expected_mrenclave.as_ref(), expected_mrsigner.as_ref())
+        {
             let error_msg = format_measurement_error(&e, &info, &args);
             handle_error(&args, &error_msg);
             return ExitCode::FAILURE;
@@ -203,7 +204,10 @@ fn validate_hex_value(value: &Option<String>, name: &str) -> Result<Option<[u8; 
         None => Ok(None),
         Some(v) => {
             if v.len() != 64 {
-                return Err(format!("Invalid {} format (expected 64 hex characters)", name));
+                return Err(format!(
+                    "Invalid {} format (expected 64 hex characters)",
+                    name
+                ));
             }
             let decoded = hex::decode(v)
                 .map_err(|e| format!("Invalid {} format (not valid hex): {}", name, e))?;
@@ -244,7 +248,10 @@ fn format_verification_error(e: &EcheckError, args: &Args) -> String {
             msg
         }
         EcheckError::InvalidQuoteFormat { version, size } => {
-            format!("Invalid quote format (version {}, size {} bytes)", version, size)
+            format!(
+                "Invalid quote format (version {}, size {} bytes)",
+                version, size
+            )
         }
         EcheckError::CertChainVerificationFailed(reason) => {
             format!("Certificate chain verification failed: {}", reason)
@@ -298,7 +305,10 @@ fn print_verbose_output(cert_pem: &[u8], quote: &Quote) {
     if let Ok(pem) = pem::parse(cert_pem) {
         if let Ok((_, cert)) = x509_parser::prelude::X509Certificate::from_der(pem.contents()) {
             let pub_key_hash = echeck::compute_public_key_hash(cert.public_key().raw);
-            println!("Certificate public key hash verified: {}", hex::encode(pub_key_hash));
+            println!(
+                "Certificate public key hash verified: {}",
+                hex::encode(pub_key_hash)
+            );
         }
     }
 
@@ -318,7 +328,10 @@ fn print_verbose_output(cert_pem: &[u8], quote: &Quote) {
 
     // Try to extract and display PCK certificate chain info
     if let Ok(pck_chain) = quote.extract_pck_cert_chain() {
-        println!("Found PCK certificate chain ({} certificates)", pck_chain.certificates.len());
+        println!(
+            "Found PCK certificate chain ({} certificates)",
+            pck_chain.certificates.len()
+        );
         for (i, cert_der) in pck_chain.certificates.iter().enumerate() {
             if let Ok((_, cert)) = x509_parser::prelude::X509Certificate::from_der(cert_der) {
                 println!("Certificate {}: {}", i + 1, cert.subject());
@@ -352,8 +365,16 @@ fn print_json_output(cert_pem: &[u8], quote: &Quote) {
         quote: Some(JsonQuoteInfo {
             version: quote.version,
             sign_type: quote.sign_type,
-            qe_svn: if quote.version == 3 { Some(quote.qe_svn) } else { None },
-            pce_svn: if quote.version == 3 { Some(quote.pce_svn) } else { None },
+            qe_svn: if quote.version == 3 {
+                Some(quote.qe_svn)
+            } else {
+                None
+            },
+            pce_svn: if quote.version == 3 {
+                Some(quote.pce_svn)
+            } else {
+                None
+            },
             raw_data_size: quote.raw_data.len(),
         }),
         certificate: None,

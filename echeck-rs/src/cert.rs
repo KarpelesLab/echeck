@@ -58,7 +58,11 @@ impl PCKCertChain {
             ));
         }
 
-        let intermediate_index = if certificates.len() > 1 { Some(1) } else { None };
+        let intermediate_index = if certificates.len() > 1 {
+            Some(1)
+        } else {
+            None
+        };
 
         Ok(Self {
             certificates,
@@ -74,13 +78,15 @@ impl PCKCertChain {
 
     /// Get the intermediate certificate DER bytes (if present)
     pub fn intermediate_cert_der(&self) -> Option<&[u8]> {
-        self.intermediate_index.map(|i| self.certificates[i].as_slice())
+        self.intermediate_index
+            .map(|i| self.certificates[i].as_slice())
     }
 
     /// Extract the PCK certificate's ECDSA public key (x, y coordinates)
     pub fn pck_public_key(&self) -> Result<[u8; 64]> {
-        let (_, cert) = X509Certificate::from_der(self.pck_cert_der())
-            .map_err(|e| EcheckError::X509ParseError(format!("Failed to parse PCK certificate: {:?}", e)))?;
+        let (_, cert) = X509Certificate::from_der(self.pck_cert_der()).map_err(|e| {
+            EcheckError::X509ParseError(format!("Failed to parse PCK certificate: {:?}", e))
+        })?;
 
         extract_ecdsa_public_key(&cert)
     }
@@ -89,21 +95,27 @@ impl PCKCertChain {
     pub fn verify_with_intel_ca(&self) -> Result<()> {
         // Parse the Intel SGX Root CA
         let root_ca_pem = pem_crate::parse_many(INTEL_SGX_ROOT_CA_PEM.as_bytes())
-            .map_err(|e| EcheckError::PemParseError(format!("Failed to parse Intel Root CA: {}", e)))?
+            .map_err(|e| {
+                EcheckError::PemParseError(format!("Failed to parse Intel Root CA: {}", e))
+            })?
             .into_iter()
             .next()
-            .ok_or_else(|| EcheckError::PemParseError("No certificate in Intel Root CA PEM".into()))?;
+            .ok_or_else(|| {
+                EcheckError::PemParseError("No certificate in Intel Root CA PEM".into())
+            })?;
 
-        let (_, root_ca) = X509Certificate::from_der(root_ca_pem.contents())
-            .map_err(|e| EcheckError::X509ParseError(format!("Failed to parse Intel Root CA: {:?}", e)))?;
+        let (_, root_ca) = X509Certificate::from_der(root_ca_pem.contents()).map_err(|e| {
+            EcheckError::X509ParseError(format!("Failed to parse Intel Root CA: {:?}", e))
+        })?;
 
         self.verify_chain(&root_ca)
     }
 
     /// Verify the certificate chain against a custom trusted CA
     pub fn verify_with_ca(&self, trusted_ca_der: &[u8]) -> Result<()> {
-        let (_, trusted_ca) = X509Certificate::from_der(trusted_ca_der)
-            .map_err(|e| EcheckError::X509ParseError(format!("Failed to parse trusted CA: {:?}", e)))?;
+        let (_, trusted_ca) = X509Certificate::from_der(trusted_ca_der).map_err(|e| {
+            EcheckError::X509ParseError(format!("Failed to parse trusted CA: {:?}", e))
+        })?;
 
         self.verify_chain(&trusted_ca)
     }
@@ -119,10 +131,9 @@ impl PCKCertChain {
         // Parse all certificates in the chain
         let mut parsed_certs = Vec::new();
         for (i, cert_der) in self.certificates.iter().enumerate() {
-            let (_, cert) = X509Certificate::from_der(cert_der)
-                .map_err(|e| EcheckError::X509ParseError(format!(
-                    "Failed to parse certificate {}: {:?}", i, e
-                )))?;
+            let (_, cert) = X509Certificate::from_der(cert_der).map_err(|e| {
+                EcheckError::X509ParseError(format!("Failed to parse certificate {}: {:?}", i, e))
+            })?;
             parsed_certs.push(cert);
         }
 
@@ -145,7 +156,8 @@ impl PCKCertChain {
                 if cert.issuer() != issuer_cert.subject() {
                     return Err(EcheckError::CertChainVerificationFailed(format!(
                         "Certificate {} issuer does not match certificate {} subject",
-                        i, i + 1
+                        i,
+                        i + 1
                     )));
                 }
 
@@ -201,12 +213,13 @@ fn extract_ecdsa_public_key(cert: &X509Certificate) -> Result<[u8; 64]> {
     Ok(result)
 }
 
-
 /// Get the Intel SGX Root CA certificate in DER format
 pub fn get_intel_sgx_root_ca_der() -> Result<Vec<u8>> {
     let pems = pem_crate::parse_many(INTEL_SGX_ROOT_CA_PEM.as_bytes())
         .map_err(|e| EcheckError::PemParseError(format!("Failed to parse Intel Root CA: {}", e)))?;
-    let p = pems.into_iter().next()
+    let p = pems
+        .into_iter()
+        .next()
         .ok_or_else(|| EcheckError::PemParseError("No certificate in Intel Root CA PEM".into()))?;
     Ok(p.contents().to_vec())
 }

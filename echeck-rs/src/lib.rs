@@ -96,7 +96,9 @@ pub fn verify_quote(cert_pem: &[u8], quote: &Quote) -> Result<()> {
     let pems = pem::parse_many(cert_pem)
         .map_err(|e| EcheckError::PemParseError(format!("Failed to parse PEM: {}", e)))?;
 
-    let p = pems.into_iter().next()
+    let p = pems
+        .into_iter()
+        .next()
         .ok_or_else(|| EcheckError::PemParseError("No PEM data found".into()))?;
 
     if p.tag() != "CERTIFICATE" {
@@ -125,10 +127,12 @@ pub fn verify_quote(cert_pem: &[u8], quote: &Quote) -> Result<()> {
     }
 
     // Step 4: PCK certificate chain validation
-    let pck_chain = quote.extract_pck_cert_chain()
-        .map_err(|e| EcheckError::CertChainVerificationFailed(format!(
-            "Failed to extract PCK certificate chain: {}", e
-        )))?;
+    let pck_chain = quote.extract_pck_cert_chain().map_err(|e| {
+        EcheckError::CertChainVerificationFailed(format!(
+            "Failed to extract PCK certificate chain: {}",
+            e
+        ))
+    })?;
 
     pck_chain.verify_with_intel_ca()?;
 

@@ -33,8 +33,9 @@ fn parse_key_and_sig(
 
     let key = VerifyingKey::from_sec1_bytes(&sec1)
         .map_err(|_| EcheckError::CryptoError("Invalid ECDSA P-256 public key".into()))?;
-    let sig = Signature::from_slice(signature_rs)
-        .map_err(|_| EcheckError::SignatureVerificationFailed("Invalid ECDSA P-256 signature".into()))?;
+    let sig = Signature::from_slice(signature_rs).map_err(|_| {
+        EcheckError::SignatureVerificationFailed("Invalid ECDSA P-256 signature".into())
+    })?;
     Ok((key, sig))
 }
 
@@ -50,8 +51,9 @@ pub fn verify_ecdsa_p256_prehashed(
     signature_rs: &[u8; 64],
 ) -> Result<()> {
     let (key, sig) = parse_key_and_sig(public_key_xy, signature_rs)?;
-    key.verify_prehash(message_hash, &sig)
-        .map_err(|_| EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into()))
+    key.verify_prehash(message_hash, &sig).map_err(|_| {
+        EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into())
+    })
 }
 
 /// Verify ECDSA P-256 signature over raw message data (hashed with SHA-256 internally)
@@ -66,8 +68,9 @@ pub fn verify_ecdsa_p256(
     signature_rs: &[u8; 64],
 ) -> Result<()> {
     let (key, sig) = parse_key_and_sig(public_key_xy, signature_rs)?;
-    key.verify(message, &sig)
-        .map_err(|_| EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into()))
+    key.verify(message, &sig).map_err(|_| {
+        EcheckError::SignatureVerificationFailed("ECDSA P-256 verification failed".into())
+    })
 }
 
 /// Constant-time comparison of two 32-byte arrays
@@ -98,8 +101,9 @@ mod tests {
     fn test_sha256() {
         let data = b"hello world";
         let hash = sha256(data);
-        let expected = hex::decode("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
-            .unwrap();
+        let expected =
+            hex::decode("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+                .unwrap();
         assert_eq!(hash.as_slice(), expected.as_slice());
     }
 
@@ -108,8 +112,9 @@ mod tests {
         let data1 = b"hello ";
         let data2 = b"world";
         let hash = sha256_multi(&[data1, data2]);
-        let expected = hex::decode("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
-            .unwrap();
+        let expected =
+            hex::decode("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+                .unwrap();
         assert_eq!(hash.as_slice(), expected.as_slice());
     }
 

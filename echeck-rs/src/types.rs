@@ -202,7 +202,7 @@ impl QuoteInfo {
             mr_signer: hex::encode(mr_signer),
             isv_prod_id,
             isv_svn,
-            report_data: report_data.map(|d| hex::encode(d)),
+            report_data: report_data.map(hex::encode),
         }
     }
 }
@@ -307,13 +307,7 @@ mod tests {
 
     #[test]
     fn test_quote_info_serialization() {
-        let info = QuoteInfo::new(
-            &[0u8; 32],
-            &[1u8; 32],
-            42,
-            1,
-            None,
-        );
+        let info = QuoteInfo::new(&[0u8; 32], &[1u8; 32], 42, 1, None);
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"isv_prod_id\":42"));
     }
