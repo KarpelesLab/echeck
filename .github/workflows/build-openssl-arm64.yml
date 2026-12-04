@@ -14,7 +14,7 @@ jobs:
       INSTALL_DIR: ${{ github.workspace }}\openssl-install
       
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
     
     - name: Install dependencies
       shell: pwsh
@@ -98,7 +98,7 @@ jobs:
         Compress-Archive -Path $packageDir -DestinationPath "$packageDir.zip"
     
     - name: Upload OpenSSL package
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: openssl-${{ env.OPENSSL_VERSION }}-windows-arm64
         path: openssl-${{ env.OPENSSL_VERSION }}-windows-arm64.zip
